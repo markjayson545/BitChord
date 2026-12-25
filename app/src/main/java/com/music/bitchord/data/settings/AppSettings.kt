@@ -4,8 +4,12 @@ import com.music.bitchord.data.model.HomeLayout
 import com.music.bitchord.data.webdav.update
 import com.music.bitchord.ui.components.VideoThumbnails
 import com.music.bitchord.ui.haptics.HapticsSettings
+import android.app.ActivityManager
+import android.app.UiModeManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -1141,9 +1145,16 @@ object AppSettings {
      * each open of the encrypted store is a keystore round trip, and a second
      * one here was a measurable slice of cold start.
      */
+    private var defaultCacheLimitBytes: Long = DEFAULT_CACHE_LIMIT_BYTES
+
     fun init(context: Context, authStore: AuthStore) {
         prefs = context.getSharedPreferences("bitchord_settings", Context.MODE_PRIVATE)
         this.authStore = authStore
+        defaultCacheLimitBytes = when {
+            isTvDevice(context) && isLowRamDevice(context) -> DEFAULT_TV_LOW_RAM_CACHE_LIMIT_BYTES
+            isTvDevice(context) -> DEFAULT_TV_CACHE_LIMIT_BYTES
+            else -> DEFAULT_CACHE_LIMIT_BYTES
+        }
         moveSecretsOutOfSettings()
         com.music.bitchord.data.spotify.LocalPlaylistStore.init(context)
         com.music.bitchord.data.OfflinePlaylists.init(
@@ -1399,7 +1410,7 @@ object AppSettings {
         lyricsSources.value = readLyricsSources()
         lyricsSourceOrder.value = readLyricsSourceOrder()
         prioritizeSyllableSync.value = prefs.getBoolean(KEY_PRIORITIZE_SYLLABLE_SYNC, false)
-        audioCacheLimitBytes.value = clampCacheLimit(prefs.getLong(KEY_CACHE_LIMIT, DEFAULT_CACHE_LIMIT_BYTES))
+        audioCacheLimitBytes.value = clampCacheLimit(prefs.getLong(KEY_CACHE_LIMIT, defaultCacheLimitBytes))
         showCacheFolder.value = prefs.getBoolean(KEY_SHOW_CACHE_FOLDER, false)
         lastfmEnabled.value = prefs.getBoolean(KEY_LASTFM_ENABLED, false)
         lastfmUsername.value = prefs.getString(KEY_LASTFM_USERNAME, "").orEmpty()
@@ -2230,7 +2241,7 @@ object AppSettings {
     }
 
     /**
-     * Clamped to [DEFAULT_CACHE_LIMIT_BYTES]..[MAX_CACHE_LIMIT_BYTES] — the floor is the default, not zero.
+     * Clamped to [MIN_CACHE_LIMIT_BYTES]..[MAX_CACHE_LIMIT_BYTES].
      * Anything past [MAX_CACHE_LIMIT_BYTES] is [UNLIMITED_CACHE_LIMIT_BYTES].
      */
     fun setAudioCacheLimitBytes(value: Long) {
@@ -2241,7 +2252,17 @@ object AppSettings {
 
     private fun clampCacheLimit(value: Long): Long =
         if (value > MAX_CACHE_LIMIT_BYTES) UNLIMITED_CACHE_LIMIT_BYTES
-        else value.coerceAtLeast(DEFAULT_CACHE_LIMIT_BYTES)
+        else value.coerceAtLeast(MIN_CACHE_LIMIT_BYTES)
+
+    private fun isTvDevice(context: Context): Boolean {
+        val uiMode = context.getSystemService(UiModeManager::class.java)?.currentModeType
+        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            context.packageManager.hasSystemFeature("android.hardware.type.television")
+    }
+
+    private fun isLowRamDevice(context: Context): Boolean =
+        context.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
 
     fun setShowCacheFolder(value: Boolean) {
         showCacheFolder.value = value
@@ -2816,6 +2837,9 @@ object AppSettings {
     const val MIN_RESONANCE_THRESHOLD_PERCENT = 10
     const val MAX_RESONANCE_THRESHOLD_PERCENT = 100
 
+    const val MIN_CACHE_LIMIT_BYTES = 64L * 1024 * 1024
+    const val DEFAULT_TV_CACHE_LIMIT_BYTES = 128L * 1024 * 1024
+    const val DEFAULT_TV_LOW_RAM_CACHE_LIMIT_BYTES = 64L * 1024 * 1024
     const val DEFAULT_CACHE_LIMIT_BYTES = 512L * 1024 * 1024
     const val MAX_CACHE_LIMIT_BYTES = 10L * 1024 * 1024 * 1024
 

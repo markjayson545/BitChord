@@ -93,6 +93,9 @@ object Downloads {
     private const val RECOVERY_WORK = "download-recovery"
     private const val RECOVERY_PERIODIC_WORK = "download-recovery-periodic"
 
+    private val initLock = Any()
+
+    @Volatile
     private lateinit var prefs: SharedPreferences
     private val json = Json { ignoreUnknownKeys = true }
     private val serializer = MapSerializer(String.serializer(), String.serializer())
@@ -182,32 +185,37 @@ object Downloads {
         get() = enqueueScope.coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
 
     fun init(context: Context) {
-        appContext = context.applicationContext
-        prefs = context.getSharedPreferences("bitchord_settings", Context.MODE_PRIVATE)
-        _saved.value = runCatching {
-            json.decodeFromString(serializer, prefs.getString(KEY_SAVED, null) ?: "{}")
-        }.getOrDefault(emptyMap())
-        _savedMetadata.value = runCatching {
-            json.decodeFromString(metadataSerializer, prefs.getString(KEY_SAVED_METADATA, null) ?: "{}")
-        }.getOrDefault(emptyMap())
-        _collections.value = runCatching {
-            json.decodeFromString(collectionSerializer, prefs.getString(KEY_SAVED_COLLECTIONS, null) ?: "{}")
-        }.getOrDefault(emptyMap())
+        synchronized(initLock) {
+            if (::prefs.isInitialized) return
+            val app = context.applicationContext
+            appContext = app
+            val openedPrefs = app.getSharedPreferences("bitchord_settings", Context.MODE_PRIVATE)
+            _saved.value = runCatching {
+                json.decodeFromString(serializer, openedPrefs.getString(KEY_SAVED, null) ?: "{}")
+            }.getOrDefault(emptyMap())
+            _savedMetadata.value = runCatching {
+                json.decodeFromString(metadataSerializer, openedPrefs.getString(KEY_SAVED_METADATA, null) ?: "{}")
+            }.getOrDefault(emptyMap())
+            _collections.value = runCatching {
+                json.decodeFromString(collectionSerializer, openedPrefs.getString(KEY_SAVED_COLLECTIONS, null) ?: "{}")
+            }.getOrDefault(emptyMap())
 
-        val restored = DownloadJobCodec.decode(prefs.getString(KEY_PENDING_JOBS, null))
-        if (restored.isNotEmpty()) {
-            synchronized(lock) {
-                pendingJobs.clear()
-                pending.clear()
-                restored.forEach { job ->
-                    pendingJobs[job.videoId] = job
-                    pending[job.videoId] = job.toSong()
+            val restored = DownloadJobCodec.decode(openedPrefs.getString(KEY_PENDING_JOBS, null))
+            prefs = openedPrefs
+            if (restored.isNotEmpty()) {
+                synchronized(lock) {
+                    pendingJobs.clear()
+                    pending.clear()
+                    restored.forEach { job ->
+                        pendingJobs[job.videoId] = job
+                        pending[job.videoId] = job.toSong()
+                    }
                 }
+                _active.update { active -> active + restored.associate { it.videoId to DownloadState.Queued } }
+                restored.forEach { DownloadSession.queued(it.toSong(), it.from) }
+                scheduleRecovery(app)
+                Log.d(TAG, "restored ${restored.size} pending download job(s)")
             }
-            _active.update { active -> active + restored.associate { it.videoId to DownloadState.Queued } }
-            restored.forEach { DownloadSession.queued(it.toSong(), it.from) }
-            scheduleRecovery(context.applicationContext)
-            Log.d(TAG, "restored ${restored.size} pending download job(s)")
         }
     }
 

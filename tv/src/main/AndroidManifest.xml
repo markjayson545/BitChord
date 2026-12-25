@@ -75,7 +75,7 @@
         android:allowBackup="true"
         android:appCategory="audio"
         android:banner="@drawable/tv_banner"
-        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -85,21 +85,6 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.BitChord"
         tools:targetApi="34">
-
-        <!--
-          One UI 7+ only routes an app's ongoing notification to Live
-          Notifications / the Now Bar if the app opts in here. Ignored by every
-          other OEM. Samsung additionally gates the non-media Live Notification
-          extras behind a per-package allowlist; the media card does not need it.
-        -->
-        <meta-data
-            android:name="com.samsung.android.support.ongoing_activity"
-            android:value="true" />
-
-        <!-- The tap on a "new songs in this playlist" notification. See PlaylistSync. -->
-        <receiver
-            android:name="com.music.bitchord.download.PlaylistSyncApproval"
-            android:exported="false" />
 
         <!--
           TV-only hooks into shared code, in place before any component starts.
@@ -127,11 +112,6 @@
                 android:name="autoStoreLocales"
                 android:value="true" />
         </service>
-
-        <!-- Android Auto support -->
-        <meta-data
-            android:name="com.google.android.gms.car.application"
-            android:resource="@xml/automotive_app_desc" />
 
         <!--
           No android:screenOrientation here, deliberately: the app follows the
@@ -337,58 +317,6 @@
             tools:node="merge" />
 
         <!--
-          Home-screen widgets. Two providers so the picker lists a 2×2 and a 4×2,
-          both of which are the same widget resized — see MediaWidget.
-
-          Not exported, which is correct for a widget provider despite the
-          launcher being the one that talks to it: the system delivers
-          APPWIDGET_UPDATE to providers regardless, and the button PendingIntents
-          are sent with this app's own identity. Exporting them would only make
-          the update broadcast reachable by anything on the device.
-        -->
-        <receiver
-            android:name=".widget.MediaWidgetSquare"
-            android:exported="false"
-            android:label="@string/widget_square_label">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_media_square" />
-        </receiver>
-
-        <receiver
-            android:name=".widget.MediaWidgetWide"
-            android:exported="false"
-            android:label="@string/widget_wide_label">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_media_wide" />
-        </receiver>
-
-        <!-- The 4×1 capsule. Its own provider and layout; see MediaWidgetPill. -->
-        <receiver
-            android:name=".widget.MediaWidgetPill"
-            android:exported="false"
-            android:label="@string/widget_pill_label">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_media_pill" />
-        </receiver>
-
-        <!-- The transport buttons. Reached only by this app's own PendingIntents. -->
-        <receiver
-            android:name=".widget.MediaWidgetActions"
-            android:exported="false" />
-
-        <!--
           Hands the Replay poster to whichever app the user picks to send it
           with. The authority is derived from the applicationId rather than
           written out, because the dev and prod flavours are two packages that
@@ -412,11 +340,6 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
-
-        <!-- Where the Cast framework asks how this app wants to cast. -->
-        <meta-data
-            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
-            android:value="com.music.bitchord.playback.cast.CastOptionsProvider" />
     </application>
 
 </manifest>

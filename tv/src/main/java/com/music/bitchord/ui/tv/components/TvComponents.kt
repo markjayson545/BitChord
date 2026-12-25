@@ -1,6 +1,8 @@
 package com.music.bitchord.ui.tv.components
 
 import android.graphics.Bitmap
+import android.os.Build
+import android.view.KeyEvent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -32,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +45,9 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -51,15 +57,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil3.BitmapImage
 import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.toBitmap
 import com.music.bitchord.data.model.artworkAt
+import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.theme.TvGlass
 import com.music.bitchord.ui.tv.theme.TvType
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -74,12 +83,16 @@ private val cardColorCache = androidx.collection.LruCache<String, Color>(300)
  * the app's shared loader, so the disk cache already holding the cover serves it.
  */
 @Composable
-fun rememberDominantCardColor(artworkUrl: String?, defaultColor: Color = Color(0xFF2C2D31)): Color {
+fun rememberDominantCardColor(
+    artworkUrl: String?,
+    defaultColor: Color = Color(0xFF2C2D31),
+    artworkPx: Int = 320,
+): Color {
     val context = LocalContext.current
     var color by remember(artworkUrl) {
         mutableStateOf(artworkUrl?.let { cardColorCache.get(it) } ?: defaultColor)
     }
-    LaunchedEffect(artworkUrl) {
+    LaunchedEffect(artworkUrl, artworkPx) {
         if (artworkUrl.isNullOrBlank()) {
             color = defaultColor
             return@LaunchedEffect
@@ -91,7 +104,7 @@ fun rememberDominantCardColor(artworkUrl: String?, defaultColor: Color = Color(0
         val extracted = withContext(Dispatchers.IO) {
             runCatching {
                 val request = ImageRequest.Builder(context)
-                    .data(artworkUrl.artworkAt(120) ?: artworkUrl)
+                    .data(artworkUrl.artworkAt(artworkPx) ?: artworkUrl)
                     .size(24, 24)
                     .allowHardware(false)
                     .build()
@@ -105,27 +118,64 @@ fun rememberDominantCardColor(artworkUrl: String?, defaultColor: Color = Color(0
     return color
 }
 
+internal fun extractDominantColor(image: coil3.Image): Color? {
+    var softwareCopy: Bitmap? = null
+    var scaled: Bitmap? = null
+    return try {
+        val source: Bitmap = if (image is BitmapImage) {
+            val bmp = image.bitmap
+            if (bmp.isRecycled) return null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bmp.config == Bitmap.Config.HARDWARE) {
+                val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+                softwareCopy = copy
+                copy
+            } else {
+                bmp
+            }
+        } else {
+            val converted = image.toBitmap(24, 24)
+            softwareCopy = converted
+            if (converted.isRecycled) return null
+            converted
+        }
+        val target = if (source.width > 24 || source.height > 24) {
+            val resized = Bitmap.createScaledBitmap(source, 24, 24, true)
+            scaled = resized
+            resized
+        } else {
+            source
+        }
+        sampleDominantColor(target)
+    } finally {
+        val s = scaled
+        if (s != null && s !== softwareCopy) s.recycle()
+        softwareCopy?.recycle()
+    }
+}
+
 private fun sampleDominantColor(bitmap: Bitmap): Color {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return Color(0xFF2C2D31)
+    val pixels = IntArray(w * h)
+    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
     var r = 0L
     var g = 0L
     var b = 0L
     var weight = 0L
-    for (x in 0 until bitmap.width) {
-        for (y in 0 until bitmap.height) {
-            val pixel = bitmap.getPixel(x, y)
-            if ((pixel ushr 24) < 100) continue
-            val pr = (pixel shr 16) and 0xff
-            val pg = (pixel shr 8) and 0xff
-            val pb = pixel and 0xff
-            // Colourful pixels count for more than greys, so a cover with a
-            // splash of colour on white doesn't average out to beige.
-            val chroma = maxOf(pr, pg, pb) - minOf(pr, pg, pb)
-            val w = 1L + chroma / 16
-            r += pr * w
-            g += pg * w
-            b += pb * w
-            weight += w
-        }
+    for (pixel in pixels) {
+        if ((pixel ushr 24) < 100) continue
+        val pr = (pixel shr 16) and 0xff
+        val pg = (pixel shr 8) and 0xff
+        val pb = pixel and 0xff
+        // Colourful pixels count for more than greys, so a cover with a
+        // splash of colour on white doesn't average out to beige.
+        val chroma = maxOf(pr, pg, pb) - minOf(pr, pg, pb)
+        val pxWeight = 1L + chroma / 16
+        r += pr * pxWeight
+        g += pg * pxWeight
+        b += pb * pxWeight
+        weight += pxWeight
     }
     if (weight == 0L) return Color(0xFF2C2D31)
     val hsv = FloatArray(3)
@@ -173,11 +223,20 @@ fun TvCard(
     }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val footer = animateColorAsState(
-        targetValue = rememberDominantCardColor(artworkUrl),
-        animationSpec = tween(300),
-        label = "cardFooter",
-    )
+    val perf = LocalTvPerformance.current
+    var dominantColor by remember(artworkUrl) {
+        mutableStateOf(artworkUrl?.let { cardColorCache.get(it) } ?: Color(0xFF2C2D31))
+    }
+    val scope = rememberCoroutineScope()
+    val footer = if (perf.reduceAnimation) {
+        null
+    } else {
+        animateColorAsState(
+            targetValue = dominantColor,
+            animationSpec = tween(300),
+            label = "cardFooter",
+        )
+    }
 
     Column(modifier = modifier.width(cardWidth)) {
         if (!categoryLabel.isNullOrBlank()) {
@@ -195,14 +254,29 @@ fun TvCard(
                 .fillMaxWidth()
                 .tvLift(interaction, RoundedCornerShape(11.dp), focusedScale = 1.07f, elevation = 18.dp)
                 .tvClick(interaction, onLongClick = onLongClick, onClick = onClick)
-                .drawBehind { drawRect(footer.value) },
+                .drawBehind { drawRect(footer?.value ?: dominantColor) },
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(aspectRatio),
             ) {
-                TvArtwork(url = artworkUrl, shape = RectangleShape, modifier = Modifier.fillMaxSize())
+                TvArtwork(
+                    url = artworkUrl,
+                    shape = RectangleShape,
+                    px = 320,
+                    onImageLoaded = { img ->
+                        if (artworkUrl != null && cardColorCache.get(artworkUrl) == null) {
+                            scope.launch(Dispatchers.Default) {
+                                runCatching { extractDominantColor(img) }.getOrNull()?.let { extracted ->
+                                    cardColorCache.put(artworkUrl, extracted)
+                                    dominantColor = extracted
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
                 if (isPlaying) {
                     Box(
                         modifier = Modifier
@@ -384,13 +458,20 @@ fun TvDialog(
     width: Dp = 448.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    var shown by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { shown = true }
-    val progress by animateFloatAsState(
-        targetValue = if (shown) 1f else 0f,
-        animationSpec = tween(220),
-        label = "tvDialogIn",
-    )
+    val perf = LocalTvPerformance.current
+    val progress = if (perf.reduceAnimation) {
+        null
+    } else {
+        var shown by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) { shown = true }
+        animateFloatAsState(
+            targetValue = if (shown) 1f else 0f,
+            animationSpec = tween(220),
+            label = "tvDialogIn",
+        )
+    }
+
+    var sawFreshSelectDown by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismissRequest,
@@ -404,7 +485,34 @@ fun TvDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = progress }
+                .onPreviewKeyEvent { event ->
+                    val native = event.nativeKeyEvent
+                    when (native.keyCode) {
+                        KeyEvent.KEYCODE_DPAD_CENTER,
+                        KeyEvent.KEYCODE_ENTER,
+                        KeyEvent.KEYCODE_NUMPAD_ENTER -> when (event.type) {
+                            KeyEventType.KeyDown -> {
+                                if (native.repeatCount == 0) {
+                                    sawFreshSelectDown = true
+                                    false
+                                } else {
+                                    !sawFreshSelectDown
+                                }
+                            }
+                            KeyEventType.KeyUp -> {
+                                if (!sawFreshSelectDown) {
+                                    true
+                                } else {
+                                    sawFreshSelectDown = false
+                                    false
+                                }
+                            }
+                            else -> false
+                        }
+                        else -> false
+                    }
+                }
+                .graphicsLayer { alpha = progress?.value ?: 1f }
                 .background(Color(0xF2111113)),
             contentAlignment = Alignment.Center,
         ) {
@@ -412,7 +520,7 @@ fun TvDialog(
                 modifier = modifier
                     .width(width)
                     .graphicsLayer {
-                        val s = 0.96f + 0.04f * progress
+                        val s = 0.96f + 0.04f * (progress?.value ?: 1f)
                         scaleX = s
                         scaleY = s
                     }

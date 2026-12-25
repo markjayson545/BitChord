@@ -26,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,7 +33,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -42,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.DetailPage
@@ -50,6 +50,7 @@ import com.music.bitchord.data.model.UiState
 import com.music.bitchord.playback.PlayerState
 import com.music.bitchord.playback.playSongs
 import com.music.bitchord.ui.MainViewModel
+import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.components.ProvideTvComfortScrolling
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvArtwork
@@ -83,7 +84,7 @@ fun TvDetailScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val detailStack by viewModel.detailStack.collectAsState()
+    val detailStack by viewModel.detailStack.collectAsStateWithLifecycle()
     val page = detailStack.lastOrNull { it.browseId == browseId }
     val scope = rememberCoroutineScope()
     var menuSong by remember { mutableStateOf<Song?>(null) }
@@ -177,40 +178,58 @@ private fun TvReleaseContent(
 ) {
     val songsState = page?.songs
     val songs = (songsState as? UiState.Success)?.data.orEmpty()
+    val summary = remember(songs) { songs.summary() }
     val suggested = page?.suggestedSongs.orEmpty()
     val numbered = type == BrowseType.ALBUM
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val perf = LocalTvPerformance.current
+    val skipTint = perf.reduceDynamicBlur || perf.isLowRam
     TvChromeScrollEffect(listState)
 
     // The cover's colour, washed down from the top of the page.
-    val tint = animateColorAsState(
-        targetValue = rememberDominantCardColor(artworkUrl, Color.Transparent),
-        animationSpec = tween(500),
-        label = "releaseTint",
+    val dominant = rememberDominantCardColor(
+        artworkUrl = if (skipTint) null else artworkUrl,
+        defaultColor = Color.Transparent,
+        artworkPx = 720,
     )
+    val animatedTint = if (perf.reduceAnimation) {
+        null
+    } else {
+        animateColorAsState(
+            targetValue = dominant,
+            animationSpec = tween(500),
+            label = "releaseTint",
+        )
+    }
 
     ProvideTvComfortScrolling(top = TvDimensions.ContentTop, bottom = 58.dp) {
         LazyColumn(
             state = listState,
             modifier = modifier
                 .fillMaxSize()
-                .drawBehind {
-                    drawRect(
-                        Brush.verticalGradient(
-                            0f to tint.value.copy(alpha = tint.value.alpha * 0.8f),
+                .drawWithCache {
+                    if (skipTint) {
+                        onDrawBehind {}
+                    } else {
+                        val tint = animatedTint?.value ?: dominant
+                        val brush = Brush.verticalGradient(
+                            0f to tint.copy(alpha = tint.alpha * 0.8f),
                             0.75f to Color.Transparent,
-                        ),
-                    )
+                        )
+                        onDrawBehind {
+                            drawRect(brush)
+                        }
+                    }
                 },
             contentPadding = PaddingValues(top = TvDimensions.ContentTop + 5.dp, bottom = 45.dp),
         ) {
-            item(key = "header") {
+            item(key = "header", contentType = "header") {
                 TvReleaseHeader(
                     title = title,
                     subtitle = subtitle,
                     artworkUrl = artworkUrl,
-                    summary = songs.summary(),
+                    summary = summary,
                     description = page?.description,
                     canPlay = songs.isNotEmpty(),
                     onPlay = { onPlay(songs, 0) },
@@ -220,12 +239,12 @@ private fun TvReleaseContent(
             }
 
             when (songsState) {
-                null, UiState.Loading -> item(key = "loading") {
+                null, UiState.Loading -> item(key = "loading", contentType = "loading") {
                     Box(Modifier.fillMaxWidth().padding(top = 32.dp), contentAlignment = Alignment.Center) {
                         TvActivityIndicator()
                     }
                 }
-                is UiState.Error -> item(key = "error") {
+                is UiState.Error -> item(key = "error", contentType = "error") {
                     if (songsState.message.contains("permission", ignoreCase = true)) {
                         TvEmptyState(
                             title = "Allow Access to Music",
@@ -238,7 +257,7 @@ private fun TvReleaseContent(
                     }
                 }
                 is UiState.Success -> if (songs.isEmpty()) {
-                    item(key = "empty") {
+                    item(key = "empty", contentType = "empty") {
                         TvEmptyState(
                             title = "No Songs",
                             message = "There's nothing to play here yet.",
@@ -246,7 +265,11 @@ private fun TvReleaseContent(
                         )
                     }
                 } else {
-                    itemsIndexed(songs, key = { index, song -> "${song.videoId}#$index" }) { index, song ->
+                    itemsIndexed(
+                        songs,
+                        key = { index, song -> "${song.videoId}#$index" },
+                        contentType = { _, _ -> "track" },
+                    ) { index, song ->
                         TvTrackLine(
                             song = song,
                             number = if (numbered) index + 1 else null,
@@ -263,10 +286,14 @@ private fun TvReleaseContent(
             // Tracks YouTube offers to round a playlist out, kept apart from
             // the playlist's own — as the phone does.
             if (suggested.isNotEmpty()) {
-                item(key = "suggestedTitle") {
+                item(key = "suggestedTitle", contentType = "suggestedTitle") {
                     TvShelfTitle(title = "Suggestions", modifier = Modifier.padding(top = 24.dp, bottom = 6.dp))
                 }
-                itemsIndexed(suggested, key = { index, song -> "s:${song.videoId}#$index" }) { index, song ->
+                itemsIndexed(
+                    suggested,
+                    key = { index, song -> "s:${song.videoId}#$index" },
+                    contentType = { _, _ -> "suggestedTrack" },
+                ) { index, song ->
                     TvTrackLine(
                         song = song,
                         number = null,
@@ -281,7 +308,7 @@ private fun TvReleaseContent(
 
             page?.sections?.forEachIndexed { index, shelf ->
                 if (shelf.items.isEmpty()) return@forEachIndexed
-                item(key = "section#$index") {
+                item(key = "section#$index", contentType = "section") {
                     TvShelf(
                         title = shelf.title,
                         items = shelf.items,
@@ -324,6 +351,7 @@ private fun TvReleaseHeader(
         horizontalArrangement = Arrangement.spacedBy(32.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
+        val perf = LocalTvPerformance.current
         val shape = RoundedCornerShape(10.dp)
         TvArtwork(
             url = artworkUrl,
@@ -331,7 +359,7 @@ private fun TvReleaseHeader(
             shape = shape,
             modifier = Modifier
                 .size(232.dp)
-                .shadow(24.dp, shape),
+                .then(if (perf.shadowsEnabled) Modifier.shadow(24.dp, shape) else Modifier),
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(

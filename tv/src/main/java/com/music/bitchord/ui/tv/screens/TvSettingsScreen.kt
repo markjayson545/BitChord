@@ -1,5 +1,6 @@
 package com.music.bitchord.ui.tv.screens
 
+import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -11,31 +12,54 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.util.UnstableApi
+import coil3.SingletonImageLoader
 import com.music.bitchord.BuildConfig
 import com.music.bitchord.data.AppUpdateChecker
+import com.music.bitchord.data.canvas.CanvasCache
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
+import com.music.bitchord.playback.AudioCache
+import com.music.bitchord.playback.karaoke.KaraokeDiscoveryState
+import com.music.bitchord.playback.karaoke.RemoteKaraokeClient
+import com.music.bitchord.playback.karaoke.RemoteKaraokeDiscovery
+import com.music.bitchord.playback.smart.AutomixModels
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.tv.TvAppMark
 import com.music.bitchord.ui.tv.audio.TvSpatialAudioEngine
+import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvChromePinned
+import com.music.bitchord.ui.tv.components.TvDialog
+import com.music.bitchord.ui.tv.components.TvDialogButton
 import com.music.bitchord.ui.tv.components.TvListHeader
 import com.music.bitchord.ui.tv.components.TvListRow
+import com.music.bitchord.ui.tv.components.TvTextField
+import com.music.bitchord.ui.tv.components.tvInitialFocus
 import com.music.bitchord.ui.tv.dialogs.TvAboutDialog
 import com.music.bitchord.ui.tv.dialogs.TvEqualizerDialog
 import com.music.bitchord.ui.tv.dialogs.TvLyricsSourcesDialog
@@ -49,9 +73,24 @@ import com.music.bitchord.ui.tv.personalization.AppThemeOption
 import com.music.bitchord.ui.tv.theme.TvDimensions
 import com.music.bitchord.ui.tv.theme.TvGlass
 import com.music.bitchord.ui.tv.theme.TvType
+import java.util.Locale
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // Discord Rich Presence is hidden on TV for now; TvDiscordDialog is kept for when it returns.
-private enum class SettingsSheet { Theme, RefreshRate, Equalizer, Scrobbling, LyricsSources, Update, About }
+private enum class SettingsSheet {
+    Theme,
+    RefreshRate,
+    Equalizer,
+    Scrobbling,
+    LyricsSources,
+    Update,
+    About,
+    KaraokeServerSearch,
+    KaraokeServerToken,
+}
 
 private const val DefaultBlurb = "Playback, sound and display preferences for BitChord on this TV."
 
@@ -60,6 +99,7 @@ private const val DefaultBlurb = "Playback, sound and display preferences for Bi
  * whatever row has focus, the grouped rows on the right. Values are written out
  * ("On", "6 s") and change in place on select; rows that need a choice open one.
  */
+@OptIn(UnstableApi::class)
 @Composable
 fun TvSettingsScreen(
     viewModel: MainViewModel,
@@ -68,33 +108,50 @@ fun TvSettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     TvChromePinned()
-    val signedIn by viewModel.signedIn.collectAsState()
-    val account by viewModel.account.collectAsState()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
+    val account by viewModel.account.collectAsStateWithLifecycle()
 
-    val automix by AppSettings.smartFadeEnabled.collectAsState()
-    val automixModels by com.music.bitchord.playback.smart.AutomixModels.state.collectAsState()
-    val crossfade by AppSettings.crossfadeSeconds.collectAsState()
-    val autoplay by AppSettings.autoplay.collectAsState()
-    val skipSilence by AppSettings.skipSilence.collectAsState()
-    val eqEnabled by AppSettings.equalizerEnabled.collectAsState()
-    val spatial by TvSettings.spatialAudioEnabled.collectAsState()
-    val loudness by AppSettings.loudnessNormalization.collectAsState()
-    val usbDac by AppSettings.preferUsbDac.collectAsState()
-    val syncedLyrics by AppSettings.syncedLyrics.collectAsState()
-    val lyricsSources by AppSettings.lyricsSources.collectAsState()
-    val canvas by AppSettings.animatedCanvas.collectAsState()
-    val lyricsCanvas by TvSettings.tvLyricsCanvasEnabled.collectAsState()
-    val nerdStats by AppSettings.showNerdStats.collectAsState()
-    val themeId by TvSettings.tvTheme.collectAsState()
-    val playerStyle by TvSettings.tvPlayerStyle.collectAsState()
-    val uiScale by TvSettings.tvUiScale.collectAsState()
-    val refreshRate by TvRefreshRateController.preference.collectAsState()
-    val reduceMotion by AppSettings.reduceAnimation.collectAsState()
-    val reduceTransparency by AppSettings.reduceDynamicBlur.collectAsState()
+    val automix by AppSettings.smartFadeEnabled.collectAsStateWithLifecycle()
+    val automixModels by AutomixModels.state.collectAsStateWithLifecycle()
+    val karaokeFeature by AppSettings.karaokeFeature.collectAsStateWithLifecycle()
+    val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
+    val karaokeServerToken by TvSettings.karaokeServerToken.collectAsStateWithLifecycle()
+    val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
+    val crossfade by AppSettings.crossfadeSeconds.collectAsStateWithLifecycle()
+    val autoplay by AppSettings.autoplay.collectAsStateWithLifecycle()
+    val skipSilence by AppSettings.skipSilence.collectAsStateWithLifecycle()
+    val eqEnabled by AppSettings.equalizerEnabled.collectAsStateWithLifecycle()
+    val spatial by TvSettings.spatialAudioEnabled.collectAsStateWithLifecycle()
+    val loudness by AppSettings.loudnessNormalization.collectAsStateWithLifecycle()
+    val usbDac by AppSettings.preferUsbDac.collectAsStateWithLifecycle()
+    val syncedLyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
+    val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
+    val canvas by AppSettings.animatedCanvas.collectAsStateWithLifecycle()
+    val lyricsCanvas by TvSettings.tvLyricsCanvasEnabled.collectAsStateWithLifecycle()
+    val nerdStats by AppSettings.showNerdStats.collectAsStateWithLifecycle()
+    val themeId by TvSettings.tvTheme.collectAsStateWithLifecycle()
+    val playerStyle by TvSettings.tvPlayerStyle.collectAsStateWithLifecycle()
+    val nowPlayingPopup by TvSettings.tvNowPlayingPopupEnabled.collectAsStateWithLifecycle()
+    val uiScale by TvSettings.tvUiScale.collectAsStateWithLifecycle()
+    val refreshRate by TvRefreshRateController.preference.collectAsStateWithLifecycle()
+    val reduceMotion by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val reduceTransparency by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
+    val audioCacheLimit by AppSettings.audioCacheLimitBytes.collectAsStateWithLifecycle()
+
+    var cacheUsedText by remember { mutableStateOf("Calculating…") }
+    var cacheCleared by remember { mutableStateOf(false) }
+    var karaokeTestStatus by remember { mutableStateOf<String?>(null) }
+    var karaokeTesting by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val bytes = withContext(Dispatchers.IO) { AudioCache.usedBytes() }
+        cacheUsedText = formatCacheBytes(bytes)
+    }
 
     var blurb by remember { mutableStateOf(DefaultBlurb) }
     var sheet by remember { mutableStateOf<SettingsSheet?>(null) }
-    val update by AppUpdateChecker.available.collectAsState()
+    val update by AppUpdateChecker.available.collectAsStateWithLifecycle()
 
     Row(
         modifier = modifier
@@ -133,8 +190,8 @@ fun TvSettingsScreen(
             contentPadding = PaddingValues(end = TvDimensions.SafeMarginHorizontal, bottom = 38.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            item { TvListHeader("Account") }
-            item {
+            item(key = "hdr_account", contentType = "header") { TvListHeader("Account") }
+            item(key = "account", contentType = "row") {
                 TvListRow(
                     title = "YouTube Music",
                     value = if (signedIn) account?.name ?: "Signed In" else "Sign In",
@@ -143,23 +200,101 @@ fun TvSettingsScreen(
                 )
             }
 
-            item { TvListHeader("Playback") }
-            item {
+            item(key = "hdr_playback", contentType = "header") { TvListHeader("Playback") }
+            item(key = "automix", contentType = "row") {
                 TvListRow(
                     title = "Automix",
                     // Its models are fetched on first use; until then songs crossfade normally.
                     value = when (val models = automixModels) {
-                        is com.music.bitchord.playback.smart.AutomixModels.State.Downloading ->
+                        is AutomixModels.State.Downloading ->
                             if (automix) "Downloading ${(models.fraction * 100).toInt()}%" else onOff(false)
-                        com.music.bitchord.playback.smart.AutomixModels.State.Failed ->
+                        AutomixModels.State.Failed ->
                             if (automix) "Download failed" else onOff(false)
                         else -> onOff(automix)
                     },
                     onFocused = { blurb = "Blends one song into the next, matched to their tempo." },
-                    onClick = { AppSettings.setSmartFadeEnabled(!automix) },
+                    onClick = {
+                        val enable = !automix
+                        if (enable) {
+                            AutomixModels.install(context.applicationContext)
+                        }
+                        AppSettings.setSmartFadeEnabled(enable)
+                    },
                 )
             }
-            item {
+            item(key = "hdr_karaoke_server", contentType = "header") { TvListHeader("Karaoke Server") }
+            item(key = "remote_karaoke", contentType = "row") {
+                TvListRow(
+                    title = "Remote Karaoke",
+                    value = if (!hasRemoteKaraoke) "Find server" else onOff(karaokeFeature),
+                    onFocused = {
+                        blurb = if (hasRemoteKaraoke) {
+                            "Streams 4-channel dual-stem audio from your Karaoke Docker server with zero ONNX/FFT load on this TV."
+                        } else {
+                            "Karaoke runs only on a remote Docker server. Select to search your local network or enter a host."
+                        }
+                    },
+                    onClick = {
+                        if (!hasRemoteKaraoke) {
+                            sheet = SettingsSheet.KaraokeServerSearch
+                        } else {
+                            val enable = !karaokeFeature
+                            AppSettings.setKaraokeFeature(enable)
+                            if (!enable) AppSettings.karaokeEnabled.value = false
+                        }
+                    },
+                )
+            }
+            item(key = "karaoke_server_url", contentType = "row") {
+                TvListRow(
+                    title = "Server",
+                    value = karaokeServerUrl.ifBlank { "Search or enter host" },
+                    onFocused = {
+                        blurb = "Search your local network for a BitChord Karaoke Docker server, or enter a host manually."
+                    },
+                    onClick = { sheet = SettingsSheet.KaraokeServerSearch },
+                )
+            }
+            item(key = "karaoke_server_token", contentType = "row") {
+                TvListRow(
+                    title = "API Token",
+                    value = if (karaokeServerToken.isNotBlank()) "Set" else "None",
+                    onFocused = {
+                        blurb = "Optional Bearer token sent when KARAOKE_API_TOKEN is configured on the server."
+                    },
+                    onClick = { sheet = SettingsSheet.KaraokeServerToken },
+                )
+            }
+            item(key = "karaoke_server_test", contentType = "row") {
+                TvListRow(
+                    title = "Test Connection",
+                    enabled = hasRemoteKaraoke && !karaokeTesting,
+                    value = when {
+                        karaokeTesting -> "Testing…"
+                        karaokeTestStatus != null -> karaokeTestStatus
+                        else -> if (hasRemoteKaraoke) "Run" else "Set URL first"
+                    },
+                    onFocused = {
+                        blurb = karaokeTestStatus ?: "Checks GET /v1/health on your Karaoke server and reports backend name and latency."
+                    },
+                    onClick = {
+                        if (!hasRemoteKaraoke || karaokeTesting) return@TvListRow
+                        karaokeTesting = true
+                        karaokeTestStatus = "Testing…"
+                        scope.launch {
+                            val result = RemoteKaraokeClient.checkHealth(karaokeServerUrl, karaokeServerToken)
+                            karaokeTesting = false
+                            val summary = result.fold(
+                                onSuccess = { info -> "OK · ${info.backend} (${info.latencyMs} ms)" },
+                                onFailure = { err -> "Failed: ${err.message ?: "unreachable"}" },
+                            )
+                            karaokeTestStatus = summary
+                            blurb = summary
+                        }
+                    },
+                )
+            }
+            item(key = "crossfade", contentType = "row") {
                 TvListRow(
                     title = "Crossfade",
                     value = if (crossfade > 0) "$crossfade s" else "Off",
@@ -176,7 +311,7 @@ fun TvSettingsScreen(
                     },
                 )
             }
-            item {
+            item(key = "autoplay", contentType = "row") {
                 TvListRow(
                     title = "Autoplay",
                     value = onOff(autoplay),
@@ -184,7 +319,7 @@ fun TvSettingsScreen(
                     onClick = { AppSettings.setAutoplay(!autoplay) },
                 )
             }
-            item {
+            item(key = "skip_silence", contentType = "row") {
                 TvListRow(
                     title = "Skip Silence",
                     value = onOff(skipSilence),
@@ -193,8 +328,8 @@ fun TvSettingsScreen(
                 )
             }
 
-            item { TvListHeader("Sound") }
-            item {
+            item(key = "hdr_sound", contentType = "header") { TvListHeader("Sound") }
+            item(key = "equalizer", contentType = "row") {
                 TvListRow(
                     title = "Equalizer",
                     value = onOff(eqEnabled),
@@ -202,7 +337,7 @@ fun TvSettingsScreen(
                     onClick = { sheet = SettingsSheet.Equalizer },
                 )
             }
-            item {
+            item(key = "spatial_audio", contentType = "row") {
                 TvListRow(
                     title = "Spatial Audio",
                     value = onOff(spatial),
@@ -213,7 +348,7 @@ fun TvSettingsScreen(
                     },
                 )
             }
-            item {
+            item(key = "sound_check", contentType = "row") {
                 TvListRow(
                     title = "Sound Check",
                     value = onOff(loudness),
@@ -221,7 +356,7 @@ fun TvSettingsScreen(
                     onClick = { AppSettings.setLoudnessNormalization(!loudness) },
                 )
             }
-            item {
+            item(key = "usb_dac", contentType = "row") {
                 TvListRow(
                     title = "USB DAC",
                     value = onOff(usbDac),
@@ -230,8 +365,16 @@ fun TvSettingsScreen(
                 )
             }
 
-            item { TvListHeader("Now Playing") }
-            item {
+            item(key = "hdr_now_playing", contentType = "header") { TvListHeader("Now Playing") }
+            item(key = "now_playing_popup", contentType = "row") {
+                TvListRow(
+                    title = "Now Playing Popup",
+                    value = onOff(nowPlayingPopup),
+                    onFocused = { blurb = "Shows a compact Now Playing and live lyrics popup while browsing for more songs." },
+                    onClick = { TvSettings.setTvNowPlayingPopupEnabled(!nowPlayingPopup) },
+                )
+            }
+            item(key = "synced_lyrics", contentType = "row") {
                 TvListRow(
                     title = "Synced Lyrics",
                     value = onOff(syncedLyrics),
@@ -239,7 +382,7 @@ fun TvSettingsScreen(
                     onClick = { AppSettings.setSyncedLyrics(!syncedLyrics) },
                 )
             }
-            item {
+            item(key = "lyrics_sources", contentType = "row") {
                 TvListRow(
                     title = "Lyrics Sources",
                     value = "${lyricsSources.size} On",
@@ -247,7 +390,7 @@ fun TvSettingsScreen(
                     onClick = { sheet = SettingsSheet.LyricsSources },
                 )
             }
-            item {
+            item(key = "motion_artwork", contentType = "row") {
                 TvListRow(
                     title = "Motion Artwork",
                     value = onOff(canvas),
@@ -255,7 +398,7 @@ fun TvSettingsScreen(
                     onClick = { AppSettings.setAnimatedCanvas(!canvas) },
                 )
             }
-            item {
+            item(key = "motion_artwork_lyrics", contentType = "row") {
                 TvListRow(
                     title = "Motion Artwork in Lyrics",
                     value = onOff(lyricsCanvas),
@@ -263,7 +406,7 @@ fun TvSettingsScreen(
                     onClick = { TvSettings.setTvLyricsCanvasEnabled(!lyricsCanvas) },
                 )
             }
-            item {
+            item(key = "nerd_stats", contentType = "row") {
                 TvListRow(
                     title = "Stats for Nerds",
                     value = onOff(nerdStats),
@@ -272,8 +415,8 @@ fun TvSettingsScreen(
                 )
             }
 
-            item { TvListHeader("Display") }
-            item {
+            item(key = "hdr_display", contentType = "header") { TvListHeader("Display") }
+            item(key = "appearance", contentType = "row") {
                 TvListRow(
                     title = "Appearance",
                     value = AppThemeOption.fromId(themeId).title,
@@ -281,7 +424,7 @@ fun TvSettingsScreen(
                     onClick = { sheet = SettingsSheet.Theme },
                 )
             }
-            item {
+            item(key = "player_background", contentType = "row") {
                 TvListRow(
                     title = "Player Background",
                     value = playerStyle.label,
@@ -292,7 +435,7 @@ fun TvSettingsScreen(
                     },
                 )
             }
-            item {
+            item(key = "interface_size", contentType = "row") {
                 TvListRow(
                     title = "Interface Size",
                     value = "${(uiScale * 100).toInt()}%",
@@ -304,7 +447,7 @@ fun TvSettingsScreen(
                     },
                 )
             }
-            item {
+            item(key = "refresh_rate", contentType = "row") {
                 TvListRow(
                     title = "Refresh Rate",
                     value = refreshRate.label.substringBefore(" ("),
@@ -312,7 +455,7 @@ fun TvSettingsScreen(
                     onClick = { sheet = SettingsSheet.RefreshRate },
                 )
             }
-            item {
+            item(key = "reduce_motion", contentType = "row") {
                 TvListRow(
                     title = "Reduce Motion",
                     value = onOff(reduceMotion),
@@ -320,7 +463,7 @@ fun TvSettingsScreen(
                     onClick = { AppSettings.setReduceAnimation(!reduceMotion) },
                 )
             }
-            item {
+            item(key = "reduce_transparency", contentType = "row") {
                 TvListRow(
                     title = "Reduce Transparency",
                     value = onOff(reduceTransparency),
@@ -329,8 +472,42 @@ fun TvSettingsScreen(
                 )
             }
 
-            item { TvListHeader("Connections") }
-            item {
+            item(key = "hdr_storage", contentType = "header") { TvListHeader("Storage") }
+            item(key = "audio_cache_limit", contentType = "row") {
+                TvListRow(
+                    title = "Audio Cache Limit",
+                    value = formatCacheLimit(audioCacheLimit),
+                    onFocused = { blurb = "Maximum space reserved for cached audio on this TV. Select to step through sizes." },
+                    onClick = {
+                        val steps = listOf(64L, 128L, 256L, 512L, 1024L).map { it * 1024L * 1024L }
+                        val next = steps.firstOrNull { it > audioCacheLimit } ?: steps.first()
+                        AppSettings.setAudioCacheLimitBytes(next)
+                    },
+                )
+            }
+            item(key = "clear_cache", contentType = "row") {
+                TvListRow(
+                    title = "Clear Cache",
+                    value = if (cacheCleared) "Cleared" else cacheUsedText,
+                    onFocused = { blurb = "Clears cached audio, motion artwork clips and images to free storage." },
+                    onClick = {
+                        cacheCleared = false
+                        scope.launch(Dispatchers.IO) {
+                            val loader = SingletonImageLoader.get(context)
+                            loader.memoryCache?.clear()
+                            loader.diskCache?.clear()
+                            CanvasCache.clear()
+                        }
+                        AudioCache.clear {
+                            cacheUsedText = "0 MB"
+                            cacheCleared = true
+                        }
+                    },
+                )
+            }
+
+            item(key = "hdr_connections", contentType = "header") { TvListHeader("Connections") }
+            item(key = "scrobbling", contentType = "row") {
                 TvListRow(
                     title = "Scrobbling",
                     onFocused = { blurb = "Last.fm and ListenBrainz." },
@@ -338,9 +515,9 @@ fun TvSettingsScreen(
                 )
             }
 
-            item { TvListHeader("General") }
+            item(key = "hdr_general", contentType = "header") { TvListHeader("General") }
             if (update != null) {
-                item {
+                item(key = "software_update", contentType = "row") {
                     TvListRow(
                         title = "Software Update",
                         value = "${update?.version.orEmpty()} Available",
@@ -349,14 +526,14 @@ fun TvSettingsScreen(
                     )
                 }
             }
-            item {
+            item(key = "set_up_again", contentType = "row") {
                 TvListRow(
                     title = "Set Up Again",
                     onFocused = { blurb = "Go through the first-time setup again." },
                     onClick = onRunSetupAgain,
                 )
             }
-            item {
+            item(key = "about", contentType = "row") {
                 TvListRow(
                     title = "About",
                     value = BuildConfig.VERSION_NAME,
@@ -375,8 +552,260 @@ fun TvSettingsScreen(
         SettingsSheet.LyricsSources -> TvLyricsSourcesDialog(onDismiss = { sheet = null })
         SettingsSheet.Update -> update?.let { TvUpdateDialog(update = it, onDismiss = { sheet = null }) }
         SettingsSheet.About -> TvAboutDialog(onDismiss = { sheet = null })
+        SettingsSheet.KaraokeServerSearch -> TvKaraokeServerDialog(
+            initialUrl = karaokeServerUrl,
+            token = karaokeServerToken,
+            onSelectServer = { server ->
+                TvSettings.setKaraokeServerUrl(server.url)
+                AppSettings.setKaraokeFeature(true)
+                val summary = if (server.requiresAuth) {
+                    "Auth required — set API Token"
+                } else {
+                    "OK · ${server.backend} (${server.latencyMs} ms)"
+                }
+                karaokeTestStatus = summary
+                blurb = summary
+                sheet = null
+            },
+            onSaveManual = { value ->
+                TvSettings.setKaraokeServerUrl(value)
+                AppSettings.setKaraokeFeature(true)
+                karaokeTestStatus = null
+                sheet = null
+            },
+            onDisconnect = {
+                TvSettings.setKaraokeServerUrl("")
+                AppSettings.karaokeEnabled.value = false
+                karaokeTestStatus = null
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
+        SettingsSheet.KaraokeServerToken -> TvKaraokeTextDialog(
+            title = "Karaoke API Token",
+            message = "Optional Bearer token matching KARAOKE_API_TOKEN on the server.",
+            placeholder = "Leave blank if no token",
+            initialValue = karaokeServerToken,
+            onSave = { value ->
+                TvSettings.setKaraokeServerToken(value)
+                karaokeTestStatus = null
+                sheet = null
+            },
+            onClear = {
+                TvSettings.setKaraokeServerToken("")
+                karaokeTestStatus = null
+                sheet = null
+            },
+            onDismiss = { sheet = null },
+        )
         null -> Unit
     }
 }
 
 private fun onOff(value: Boolean) = if (value) "On" else "Off"
+
+@Composable
+private fun TvKaraokeServerDialog(
+    initialUrl: String,
+    token: String,
+    onSelectServer: (com.music.bitchord.playback.karaoke.DiscoveredKaraokeServer) -> Unit,
+    onSaveManual: (String) -> Unit,
+    onDisconnect: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var searchEpoch by remember { mutableStateOf(0) }
+    var discovery by remember {
+        mutableStateOf(
+            KaraokeDiscoveryState(
+                scanning = true,
+                scanned = 0,
+                total = 0,
+                servers = emptyList(),
+            ),
+        )
+    }
+    var showManualInput by remember { mutableStateOf(false) }
+    var manualHost by remember(initialUrl) { mutableStateOf(initialUrl) }
+
+    LaunchedEffect(searchEpoch, token, initialUrl) {
+        discovery = KaraokeDiscoveryState(scanning = true, scanned = 0, total = 0, servers = emptyList())
+        RemoteKaraokeDiscovery.discover(
+            context = context,
+            token = token,
+            extraCandidateUrls = listOfNotNull(initialUrl.takeIf { it.isNotBlank() }),
+        ).collect { state ->
+            discovery = state
+        }
+    }
+
+    LaunchedEffect(discovery.scanning, discovery.servers.isEmpty()) {
+        if (!discovery.scanning && discovery.servers.isEmpty()) {
+            showManualInput = true
+        }
+    }
+
+    val saveManual = {
+        val cleaned = manualHost.trim()
+        if (cleaned.isNotEmpty()) onSaveManual(cleaned)
+    }
+
+    TvDialog(
+        title = "Find Karaoke Server",
+        message = "Searching your local network for BitChord Karaoke servers.",
+        onDismissRequest = onDismiss,
+        width = 512.dp,
+    ) {
+        if (discovery.scanning) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(bottom = 14.dp),
+            ) {
+                TvActivityIndicator(size = 18.dp)
+                Text(
+                    text = if (discovery.total > 0) {
+                        "Searching local network… (${discovery.scanned}/${discovery.total})"
+                    } else {
+                        "Searching local network…"
+                    },
+                    style = TvType.Callout,
+                    color = TvGlass.TextSecondary,
+                )
+            }
+        }
+
+        if (discovery.servers.isNotEmpty()) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 200.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                items(discovery.servers, key = { it.url }) { server ->
+                    val isCurrent = server.url == initialUrl
+                    val subtitle = if (server.requiresAuth) {
+                        "Authentication required · ${server.latencyMs} ms"
+                    } else {
+                        "${server.backend} · ${server.cachedTracks} cached · ${server.latencyMs} ms"
+                    }
+                    TvListRow(
+                        title = "${server.host}:${server.port}",
+                        subtitle = subtitle,
+                        trailingIcon = if (isCurrent) Icons.Rounded.Check else null,
+                        modifier = if (server == discovery.servers.first() && !showManualInput) {
+                            Modifier.tvInitialFocus()
+                        } else {
+                            Modifier
+                        },
+                        onClick = { onSelectServer(server) },
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        } else if (!discovery.scanning) {
+            Text(
+                text = "No Karaoke servers found on your local network. Enter a host or IP below.",
+                style = TvType.Callout,
+                color = TvGlass.TextSecondary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(bottom = 14.dp),
+            )
+        }
+
+        if (showManualInput) {
+            TvTextField(
+                value = manualHost,
+                onValueChange = { manualHost = it },
+                placeholder = "192.168.1.50:8765 or https://…",
+                capitalization = KeyboardCapitalization.None,
+                imeAction = ImeAction.Done,
+                onImeAction = saveManual,
+                modifier = if (discovery.servers.isEmpty()) Modifier.tvInitialFocus() else Modifier,
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            TvDialogButton(
+                text = "Save Host",
+                enabled = manualHost.isNotBlank(),
+                onClick = saveManual,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+        } else {
+            TvDialogButton(
+                text = "Enter Host Manually",
+                onClick = { showManualInput = true },
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+
+        TvDialogButton(
+            text = "Search Again",
+            enabled = !discovery.scanning,
+            onClick = { searchEpoch++ },
+        )
+        if (initialUrl.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            TvDialogButton(
+                text = "Disconnect Server",
+                destructive = true,
+                onClick = onDisconnect,
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        TvDialogButton(text = "Cancel", onClick = onDismiss)
+    }
+}
+
+@Composable
+private fun TvKaraokeTextDialog(
+    title: String,
+    message: String,
+    placeholder: String,
+    initialValue: String,
+    onSave: (String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var text by remember(initialValue) { mutableStateOf(initialValue) }
+    TvDialog(title = title, message = message, onDismissRequest = onDismiss) {
+        TvTextField(
+            value = text,
+            onValueChange = { text = it },
+            placeholder = placeholder,
+            capitalization = KeyboardCapitalization.None,
+            imeAction = ImeAction.Done,
+            onImeAction = { onSave(text) },
+            modifier = Modifier.tvInitialFocus(),
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+        TvDialogButton(text = "Save", onClick = { onSave(text) })
+        if (initialValue.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            TvDialogButton(text = "Clear", onClick = onClear)
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        TvDialogButton(text = "Cancel", onClick = onDismiss)
+    }
+}
+
+private fun formatCacheBytes(bytes: Long): String = when {
+    bytes <= 0L -> "0 MB"
+    bytes >= 1024L * 1024L * 1024L -> {
+        val gb = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        String.format(Locale.US, "%.1f GB", gb)
+    }
+    else -> {
+        val mb = (bytes / (1024.0 * 1024.0)).roundToInt().coerceAtLeast(1)
+        "$mb MB"
+    }
+}
+
+private fun formatCacheLimit(bytes: Long): String = when {
+    bytes >= AppSettings.UNLIMITED_CACHE_LIMIT_BYTES -> "Unlimited"
+    bytes >= 1024L * 1024L * 1024L -> {
+        val gb = bytes / (1024L * 1024L * 1024L)
+        if (bytes % (1024L * 1024L * 1024L) == 0L) "$gb GB"
+        else String.format(Locale.US, "%.1f GB", bytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
+    }
+    else -> "${(bytes / (1024L * 1024L)).coerceAtLeast(0L)} MB"
+}

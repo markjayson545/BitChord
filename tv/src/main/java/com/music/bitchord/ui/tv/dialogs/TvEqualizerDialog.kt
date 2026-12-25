@@ -38,12 +38,12 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.EqLayout
 import com.music.bitchord.playback.EqualizerPreset
+import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.components.TvButton
 import com.music.bitchord.ui.tv.components.TvDialog
 import com.music.bitchord.ui.tv.components.TvListRow
@@ -93,9 +94,10 @@ private enum class EqTab(val label: String) {
 fun TvEqualizerDialog(
     onDismiss: () -> Unit,
 ) {
-    val enabled by AppSettings.equalizerEnabled.collectAsState()
-    val currentPreset by AppSettings.equalizerPreset.collectAsState()
-    val bands by AppSettings.equalizerBands.collectAsState()
+    val enabled by AppSettings.equalizerEnabled.collectAsStateWithLifecycle()
+    val currentPreset by AppSettings.equalizerPreset.collectAsStateWithLifecycle()
+    val bands by AppSettings.equalizerBands.collectAsStateWithLifecycle()
+    val tabLabels = remember { EqTab.entries.map { it.label } }
     var tab by remember { mutableStateOf(EqTab.BANDS) }
 
     val presets: List<Pair<EqualizerPreset, String>> = remember {
@@ -128,7 +130,7 @@ fun TvEqualizerDialog(
         )
         Spacer(modifier = Modifier.height(14.dp))
         TvSegmented(
-            options = EqTab.entries.map { it.label },
+            options = tabLabels,
             selectedIndex = tab.ordinal,
             onSelect = { tab = EqTab.entries[it] },
         )
@@ -183,7 +185,11 @@ fun TvEqualizerDialog(
                     .heightIn(max = 240.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                items(presets) { (preset, label) ->
+                items(
+                    items = presets,
+                    key = { (preset, _) -> preset.name },
+                    contentType = { "preset" },
+                ) { (preset, label) ->
                     val selected = if (preset == EqualizerPreset.FLAT) {
                         !enabled || currentPreset == preset
                     } else {
@@ -224,11 +230,16 @@ private fun TvBandFader(
         isFocused -> 1.08f
         else -> 1.0f
     }
-    val faderScale by animateFloatAsState(
-        targetValue = targetScale,
-        animationSpec = appleSpring(AppleSpringPreset.Snappy),
-        label = "bandFaderScale",
-    )
+    val reduceAnimation = LocalTvPerformance.current.reduceAnimation
+    val faderScale = if (reduceAnimation) {
+        targetScale
+    } else {
+        animateFloatAsState(
+            targetValue = targetScale,
+            animationSpec = appleSpring(AppleSpringPreset.Snappy),
+            label = "bandFaderScale",
+        ).value
+    }
 
     val maxDb = EqLayout.MANUAL_RANGE_DB // 12 dB
 

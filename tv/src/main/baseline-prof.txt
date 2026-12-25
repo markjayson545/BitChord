@@ -1,0 +1,6 @@
+# Baseline profile for BitChord TV: ahead-of-time compilation for the TV UI
+# and shared playback/data classes on sideloaded installs via profileinstaller.
+HSPLcom/music/bitchord/**->**(**)**
+Lcom/music/bitchord/**;
+HSPLandroidx/tv/**->**(**)**
+Landroidx/tv/**;

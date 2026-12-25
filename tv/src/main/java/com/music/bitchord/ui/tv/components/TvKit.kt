@@ -12,6 +12,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.BringIntoViewSpec
@@ -72,6 +73,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
@@ -80,14 +82,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.size.Precision
 import com.music.bitchord.data.model.MoodGenre
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.artworkAt
 import com.music.bitchord.ui.screens.MOOD_CARD_ASPECT
 import com.music.bitchord.ui.screens.MoodGenreSleeve
+import com.music.bitchord.ui.tv.LocalTvPerformance
+import com.music.bitchord.ui.tv.LocalTvScreenVisible
 import com.music.bitchord.ui.tv.theme.TvDimensions
 import com.music.bitchord.ui.tv.theme.TvGlass
 import com.music.bitchord.ui.tv.theme.TvType
@@ -116,50 +123,152 @@ fun Modifier.tvLift(
     val focused by interactionSource.collectIsFocusedAsState()
     val pressed by interactionSource.collectIsPressedAsState()
     val chrome = LocalTvChrome.current
+    val perf = LocalTvPerformance.current
     val requester = remember { FocusRequester() }
     LaunchedEffect(focused) { if (focused) chrome.lastFocused = requester }
-    val scale = animateFloatAsState(
-        targetValue = when {
-            pressed -> 1f + (focusedScale - 1f) * 0.35f
-            focused -> focusedScale
-            else -> 1f
-        },
-        animationSpec = LiftSpring,
-        label = "tvLiftScale",
-    )
-    val shadow = animateDpAsState(
-        targetValue = if (focused && !pressed) elevation else 0.dp,
-        animationSpec = LiftDpSpring,
-        label = "tvLiftShadow",
-    )
+    val targetScale = when {
+        pressed -> 1f + (focusedScale - 1f) * 0.35f
+        focused -> focusedScale
+        else -> 1f
+    }
+    val scale = if (perf.reduceAnimation) {
+        null
+    } else {
+        animateFloatAsState(
+            targetValue = targetScale,
+            animationSpec = LiftSpring,
+            label = "tvLiftScale",
+        )
+    }
+    val shadows = perf.shadowsEnabled && elevation > 0.dp
+    val shadow = if (shadows && !perf.reduceAnimation) {
+        animateDpAsState(
+            targetValue = if (focused && !pressed) elevation else 0.dp,
+            animationSpec = LiftDpSpring,
+            label = "tvLiftShadow",
+        )
+    } else {
+        null
+    }
+    val focusBorder = if (!perf.shadowsEnabled && focused && focusedScale > 1f) {
+        Modifier.border(2.dp, Color.White.copy(alpha = 0.85f), shape)
+    } else {
+        Modifier
+    }
     return this
         .focusRequester(requester)
         .zIndex(if (focused) 1f else 0f)
         .graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
-            shadowElevation = shadow.value.toPx()
+            val s = scale?.value ?: targetScale
+            scaleX = s
+            scaleY = s
+            shadowElevation = if (shadows && !perf.reduceAnimation) {
+                shadow?.value?.toPx() ?: 0f
+            } else {
+                0f
+            }
             this.shape = shape
             clip = true
             ambientShadowColor = Color.Black
             spotShadowColor = Color.Black
         }
+        .then(focusBorder)
 }
 
-/** Click (and optional long-press) with no ripple; on TV this is also the focus target. */
+private class TvLongPressState {
+    var handled: Boolean = false
+    var downEventTime: Long = -1L
+}
+
+private const val TV_LONG_PRESS_MS = 450L
+
+/**
+ * Click (and optional long-press) with no ripple; on TV this is also the focus target.
+ *
+ * Explicitly detects Android TV remote long-presses (held `DPAD_CENTER` / `ENTER` or
+ * `KEYCODE_MENU`) in [onPreviewKeyEvent] and consumes the matching `KeyUp` so short-click
+ * playback never fires after the action popup opens.
+ */
 @OptIn(ExperimentalFoundationApi::class)
+@Composable
 fun Modifier.tvClick(
     interactionSource: MutableInteractionSource,
     enabled: Boolean = true,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
-): Modifier = combinedClickable(
-    interactionSource = interactionSource,
-    indication = null,
-    enabled = enabled,
-    onLongClick = onLongClick,
-    onClick = onClick,
-)
+): Modifier {
+    val keyModifier = if (enabled && onLongClick != null) {
+        val state = remember { TvLongPressState() }
+        Modifier.onPreviewKeyEvent { event ->
+            val native = event.nativeKeyEvent
+            when (native.keyCode) {
+                android.view.KeyEvent.KEYCODE_MENU -> {
+                    if (event.type == KeyEventType.KeyDown && native.repeatCount == 0) {
+                        onLongClick()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                android.view.KeyEvent.KEYCODE_ENTER,
+                android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    when (event.type) {
+                        KeyEventType.KeyDown -> {
+                            if (native.repeatCount == 0) {
+                                state.handled = false
+                                state.downEventTime = native.eventTime
+                                false
+                            } else if (
+                                !state.handled && (
+                                    native.isLongPress ||
+                                        native.repeatCount >= 3 ||
+                                        (state.downEventTime > 0L && native.eventTime - state.downEventTime >= TV_LONG_PRESS_MS)
+                                    )
+                            ) {
+                                state.handled = true
+                                onLongClick()
+                                true
+                            } else {
+                                state.handled
+                            }
+                        }
+                        KeyEventType.KeyUp -> {
+                            val consumed = state.handled
+                            state.handled = false
+                            state.downEventTime = -1L
+                            consumed
+                        }
+                        else -> false
+                    }
+                }
+                else -> false
+            }
+        }
+    } else if (enabled) {
+        Modifier.onPreviewKeyEvent { event ->
+            val native = event.nativeKeyEvent
+            when (native.keyCode) {
+                android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                android.view.KeyEvent.KEYCODE_ENTER,
+                android.view.KeyEvent.KEYCODE_NUMPAD_ENTER ->
+                    event.type == KeyEventType.KeyDown && native.repeatCount > 0
+                else -> false
+            }
+        }
+    } else {
+        Modifier
+    }
+    return this
+        .then(keyModifier)
+        .combinedClickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            onLongClick = onLongClick,
+            onClick = onClick,
+        )
+}
 
 /**
  * Fills the layer behind the content with the resting colour, or the white platter
@@ -172,12 +281,18 @@ fun Modifier.tvPlatter(
     focused: Color = TvGlass.Platter,
 ): Modifier {
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val color = animateColorAsState(
-        targetValue = if (isFocused) focused else resting,
-        animationSpec = tween(140),
-        label = "tvPlatter",
-    )
-    return drawBehind { drawRect(color.value) }
+    val perf = LocalTvPerformance.current
+    val targetColor = if (isFocused) focused else resting
+    return if (perf.reduceAnimation) {
+        drawBehind { drawRect(targetColor) }
+    } else {
+        val color = animateColorAsState(
+            targetValue = targetColor,
+            animationSpec = tween(140),
+            label = "tvPlatter",
+        )
+        drawBehind { drawRect(color.value) }
+    }
 }
 
 /** Puts focus here once, when this first enters composition. */
@@ -389,27 +504,48 @@ fun TvArtwork(
     url: String?,
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(10.dp),
-    px: Int = 544,
+    px: Int = 320,
     glyph: ImageVector = Icons.Rounded.MusicNote,
+    onImageLoaded: ((coil3.Image) -> Unit)? = null,
 ) {
+    val context = LocalContext.current
     val model = remember(url, px) { url.artworkAt(px) ?: url }
+    val request = remember(context, model, px) {
+        if (model.isNullOrBlank()) {
+            null
+        } else {
+            ImageRequest.Builder(context)
+                .data(model)
+                .size(px)
+                .precision(Precision.INEXACT)
+                .build()
+        }
+    }
+    var loaded by remember(model) { mutableStateOf(false) }
     Box(
         modifier = modifier
             .clip(shape)
             .background(TvGlass.Placeholder),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = glyph,
-            contentDescription = null,
-            tint = Color.White.copy(alpha = 0.22f),
-            modifier = Modifier.fillMaxSize(0.34f),
-        )
-        if (!model.isNullOrBlank()) {
+        if (!loaded) {
+            Icon(
+                imageVector = glyph,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.22f),
+                modifier = Modifier.fillMaxSize(0.34f),
+            )
+        }
+        if (request != null) {
             AsyncImage(
-                model = model,
+                model = request,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                onSuccess = { state ->
+                    loaded = true
+                    onImageLoaded?.invoke(state.result.image)
+                },
+                onError = { loaded = false },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -436,8 +572,15 @@ fun TvLockup(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val perf = LocalTvPerformance.current
     val shape = if (circle) CircleShape else RoundedCornerShape(10.dp)
-    val captionDrop = animateDpAsState(if (focused) 7.dp else 0.dp, LiftDpSpring, label = "captionDrop")
+    val targetDrop = if (focused) 7.dp else 0.dp
+    val captionDrop = if (perf.reduceAnimation) {
+        null
+    } else {
+        animateDpAsState(targetDrop, LiftDpSpring, label = "captionDrop")
+    }
+    val artworkPx = if (width != Dp.Unspecified && width <= 135.dp) 256 else 320
 
     Column(
         // Dp.Unspecified fills the cell it's given — a grid column rather than a shelf slot.
@@ -454,6 +597,7 @@ fun TvLockup(
             TvArtwork(
                 url = artworkUrl,
                 shape = shape,
+                px = artworkPx,
                 modifier = Modifier.fillMaxSize(),
             )
             overlay?.invoke(this)
@@ -461,7 +605,7 @@ fun TvLockup(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { translationY = captionDrop.value.toPx() }
+                .graphicsLayer { translationY = (captionDrop?.value ?: targetDrop).toPx() }
                 .padding(top = 8.dp),
             horizontalAlignment = if (circle) Alignment.CenterHorizontally else Alignment.Start,
         ) {
@@ -863,15 +1007,21 @@ fun TvActivityIndicator(
     size: Dp = 24.dp,
     color: Color = Color.White,
 ) {
-    val transition = rememberInfiniteTransition(label = "tvSpinner")
-    val step = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 8f,
-        animationSpec = infiniteRepeatable(tween(durationMillis = 840, easing = LinearEasing)),
-        label = "tvSpinnerStep",
-    )
+    val visible = LocalTvScreenVisible.current
+    val reduceAnimation = LocalTvPerformance.current.reduceAnimation
+    val step = if (visible && !reduceAnimation) {
+        val transition = rememberInfiniteTransition(label = "tvSpinner")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 8f,
+            animationSpec = infiniteRepeatable(tween(durationMillis = 840, easing = LinearEasing)),
+            label = "tvSpinnerStep",
+        )
+    } else {
+        null
+    }
     Canvas(modifier = modifier.size(size)) {
-        val head = floor(step.value).toInt() % 8
+        val head = step?.let { floor(it.value).toInt() % 8 } ?: 0
         val radius = this.size.minDimension / 2f
         val stroke = radius * 0.2f
         for (i in 0 until 8) {

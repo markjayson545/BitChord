@@ -20,7 +20,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +32,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseItem
 import com.music.bitchord.data.model.BrowseType
@@ -76,12 +76,12 @@ fun TvSearchScreen(
     onNavigateToNowPlaying: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val query by viewModel.query.collectAsState()
-    val resultsState by viewModel.results.collectAsState()
-    val filter by viewModel.filter.collectAsState()
-    val history by viewModel.searchHistory.collectAsState()
-    val suggestions by viewModel.suggestions.collectAsState()
-    val loadingMore by viewModel.searchLoadingMore.collectAsState()
+    val query by viewModel.query.collectAsStateWithLifecycle()
+    val resultsState by viewModel.results.collectAsStateWithLifecycle()
+    val filter by viewModel.filter.collectAsStateWithLifecycle()
+    val history by viewModel.searchHistory.collectAsStateWithLifecycle()
+    val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
+    val loadingMore by viewModel.searchLoadingMore.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     var menuSong by remember { mutableStateOf<Song?>(null) }
@@ -127,6 +127,24 @@ fun TvSearchScreen(
 
     val results = (resultsState as? UiState.Success)?.data
     val deduped = remember(results) { results?.deduplicated().orEmpty() }
+    val filterLabels = remember { SearchFilters.map { it.label } }
+    val historyRows = remember(history) { history.chunked(GridColumns) }
+    val dedupedSongs = remember(deduped) { deduped.mapNotNull { it.song() } }
+    val dedupedBrowse = remember(deduped) { deduped.filterIsInstance<SearchResult.Browse>().map { it.item } }
+    val topResults = remember(deduped) { deduped.take(10) }
+    val topSongRows = remember(dedupedSongs) { dedupedSongs.take(12).chunked(3) }
+    val allSongRows = remember(dedupedSongs) { dedupedSongs.chunked(3) }
+    val browseRows = remember(dedupedBrowse) { dedupedBrowse.chunked(GridColumns) }
+    val groupedBrowse = remember(dedupedBrowse) {
+        listOf(
+            BrowseType.ARTIST to "Artists",
+            BrowseType.ALBUM to "Albums",
+            BrowseType.PLAYLIST to "Playlists",
+            BrowseType.OTHER to "More",
+        ).mapNotNull { (t, label) ->
+            dedupedBrowse.filter { it.type == t }.takeIf { it.isNotEmpty() }?.let { Triple(t, label, it) }
+        }
+    }
     if (results != null && filter != SearchFilter.ALL) {
         val nearEnd by remember(listState) {
             derivedStateOf {
@@ -143,7 +161,7 @@ fun TvSearchScreen(
         contentPadding = PaddingValues(top = TvDimensions.ContentTop, bottom = 45.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        item(key = "field") {
+        item(key = "field", contentType = "field") {
             Column(
                 modifier = Modifier.padding(horizontal = TvDimensions.SafeMarginHorizontal),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -163,7 +181,7 @@ fun TvSearchScreen(
                 if (resultsState != null) {
                     Spacer(modifier = Modifier.height(14.dp))
                     TvSegmented(
-                        options = SearchFilters.map { it.label },
+                        options = filterLabels,
                         selectedIndex = SearchFilters.indexOf(filter).coerceAtLeast(0),
                         onSelect = { viewModel.onFilterChange(SearchFilters[it]) },
                     )
@@ -174,7 +192,7 @@ fun TvSearchScreen(
 
         when (val state = resultsState) {
             null -> if (query.isNotBlank() && suggestions.isNotEmpty()) {
-                items(suggestions, key = { "suggest:$it" }) { suggestion ->
+                items(suggestions, key = { "suggest:$it" }, contentType = { "suggestion" }) { suggestion ->
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         TvListRow(
                             title = suggestion,
@@ -190,7 +208,7 @@ fun TvSearchScreen(
                 }
             } else {
                 idleContent(
-                    history = history,
+                    historyRows = historyRows,
                     onHistory = { entity ->
                         val type = when (entity.entityType) {
                             EntityType.ALBUM -> BrowseType.ALBUM
@@ -214,18 +232,19 @@ fun TvSearchScreen(
                         }
                     },
                     onClearHistory = viewModel::clearSearchHistory,
+                    onSongMenu = { menuSong = it },
                 )
             }
-            UiState.Loading -> item(key = "loading") {
+            UiState.Loading -> item(key = "loading", contentType = "loading") {
                 Box(Modifier.fillMaxWidth().padding(top = 48.dp), contentAlignment = Alignment.Center) {
                     TvActivityIndicator()
                 }
             }
-            is UiState.Error -> item(key = "error") {
+            is UiState.Error -> item(key = "error", contentType = "error") {
                 TvErrorState(message = state.message, onRetry = viewModel::submitSearch, modifier = Modifier.height(256.dp))
             }
             is UiState.Success -> if (deduped.isEmpty()) {
-                item(key = "empty") {
+                item(key = "empty", contentType = "empty") {
                     TvEmptyState(
                         title = "No Results",
                         message = "Nothing matched “$query”. Check the spelling or try other words.",
@@ -233,11 +252,25 @@ fun TvSearchScreen(
                     )
                 }
             } else if (filter == SearchFilter.ALL) {
-                groupedResults(deduped, playResult, openBrowse, onSongMenu = { menuSong = it })
+                groupedResults(
+                    topResults = topResults,
+                    topSongRows = topSongRows,
+                    groupedBrowse = groupedBrowse,
+                    onPlaySong = playResult,
+                    onOpen = openBrowse,
+                    onSongMenu = { menuSong = it },
+                )
             } else {
-                filteredResults(deduped, playResult, openBrowse, onSongMenu = { menuSong = it })
+                filteredResults(
+                    showSongs = dedupedSongs.size >= deduped.size / 2,
+                    songRows = allSongRows,
+                    browseRows = browseRows,
+                    onPlaySong = playResult,
+                    onOpen = openBrowse,
+                    onSongMenu = { menuSong = it },
+                )
                 if (loadingMore) {
-                    item(key = "more") {
+                    item(key = "more", contentType = "more") {
                         Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                             TvActivityIndicator()
                         }
@@ -263,12 +296,13 @@ fun TvSearchScreen(
  * a grid of lockups — with a Clear on its heading.
  */
 private fun LazyListScope.idleContent(
-    history: List<com.music.bitchord.data.model.SearchHistoryEntity>,
-    onHistory: (com.music.bitchord.data.model.SearchHistoryEntity) -> Unit,
+    historyRows: List<List<SearchHistoryEntity>>,
+    onHistory: (SearchHistoryEntity) -> Unit,
     onClearHistory: () -> Unit,
+    onSongMenu: (Song) -> Unit,
 ) {
-    if (history.isEmpty()) {
-        item(key = "idleEmpty") {
+    if (historyRows.isEmpty()) {
+        item(key = "idleEmpty", contentType = "empty") {
             TvEmptyState(
                 title = "Search BitChord",
                 message = "Find songs, albums, artists and playlists.",
@@ -277,14 +311,18 @@ private fun LazyListScope.idleContent(
         }
         return
     }
-    item(key = "recentTitle") {
+    item(key = "recentTitle", contentType = "sectionTitle") {
         TvShelfTitle(
             title = "Recent Searches",
             trailing = { TvButton(text = "Clear", onClick = onClearHistory) },
             modifier = Modifier.padding(top = 6.dp, bottom = 5.dp),
         )
     }
-    items(history.chunked(GridColumns), key = { row -> "recent:" + row.first().let { "${it.entityType}:${it.id}:${it.title}" } }) { row ->
+    items(
+        historyRows,
+        key = { row -> "recent:" + row.first().let { "${it.entityType}:${it.id}:${it.title}" } },
+        contentType = { "historyRow" },
+    ) { row ->
         TvGridRow(count = row.size) { index, cell ->
             val entity = row[index]
             TvLockup(
@@ -294,6 +332,20 @@ private fun LazyListScope.idleContent(
                 circle = entity.entityType == EntityType.ARTIST,
                 width = Dp.Unspecified,
                 onClick = { onHistory(entity) },
+                onLongClick = if (entity.entityType == EntityType.TRACK) {
+                    {
+                        onSongMenu(
+                            Song(
+                                videoId = entity.id,
+                                title = entity.title,
+                                artist = entity.subtitle,
+                                thumbnailUrl = entity.artworkUrl,
+                            ),
+                        )
+                    }
+                } else {
+                    null
+                },
                 modifier = cell,
             )
         }
@@ -320,42 +372,43 @@ private fun TvGridRow(count: Int, cell: @Composable RowScope.(index: Int, cell: 
 
 /** "All": the best matches first, then a shelf per kind. */
 private fun LazyListScope.groupedResults(
-    results: List<SearchResult>,
+    topResults: List<SearchResult>,
+    topSongRows: List<List<Song>>,
+    groupedBrowse: List<Triple<BrowseType, String, List<BrowseItem>>>,
     onPlaySong: (Song) -> Unit,
     onOpen: (BrowseItem) -> Unit,
     onSongMenu: (Song) -> Unit,
 ) {
-    val songs = results.mapNotNull { it.song() }
-    val browse = results.filterIsInstance<SearchResult.Browse>().map { it.item }
-
-    item(key = "top") {
-        TvShelf(title = "Top Results", items = results.take(10), key = { it.resultKey() }) { result ->
+    item(key = "top", contentType = "shelf") {
+        TvShelf(
+            title = "Top Results",
+            items = topResults,
+            key = { it.resultKey() },
+            contentType = { if (it is SearchResult.Browse && it.item.type == BrowseType.ARTIST) "artist" else "lockup" },
+        ) { result ->
             ResultLockup(result, onPlaySong, onOpen, onSongMenu)
         }
     }
-    if (songs.isNotEmpty()) {
-        item(key = "songsTitle") { TvShelfTitle(title = "Songs") }
-        songGrid(songs.take(12), onPlaySong, onSongMenu, keyPrefix = "song")
+    if (topSongRows.isNotEmpty()) {
+        item(key = "songsTitle", contentType = "sectionTitle") { TvShelfTitle(title = "Songs") }
+        songGrid(topSongRows, onPlaySong, onSongMenu, keyPrefix = "song")
     }
-    listOf(
-        BrowseType.ARTIST to "Artists",
-        BrowseType.ALBUM to "Albums",
-        BrowseType.PLAYLIST to "Playlists",
-        BrowseType.OTHER to "More",
-    ).forEach { (type, title) ->
-        val group = browse.filter { it.type == type }
-        if (group.isNotEmpty()) {
-            item(key = "group:$type") {
-                TvShelf(title = title, items = group, key = { it.browseId }) { item ->
-                    TvLockup(
-                        title = item.title,
-                        subtitle = if (type == BrowseType.ARTIST) null else item.subtitle,
-                        artworkUrl = item.thumbnailUrl,
-                        circle = type == BrowseType.ARTIST,
-                        width = if (type == BrowseType.ARTIST) 120.dp else 131.dp,
-                        onClick = { onOpen(item) },
-                    )
-                }
+    groupedBrowse.forEach { (type, title, group) ->
+        item(key = "group:$type", contentType = "shelf") {
+            TvShelf(
+                title = title,
+                items = group,
+                key = { it.browseId },
+                contentType = { if (type == BrowseType.ARTIST) "artist" else "lockup" },
+            ) { item ->
+                TvLockup(
+                    title = item.title,
+                    subtitle = if (type == BrowseType.ARTIST) null else item.subtitle,
+                    artworkUrl = item.thumbnailUrl,
+                    circle = type == BrowseType.ARTIST,
+                    width = if (type == BrowseType.ARTIST) 120.dp else 131.dp,
+                    onClick = { onOpen(item) },
+                )
             }
         }
     }
@@ -363,18 +416,22 @@ private fun LazyListScope.groupedResults(
 
 /** One kind only: songs as a three-column list, everything else as a grid of lockups. */
 private fun LazyListScope.filteredResults(
-    results: List<SearchResult>,
+    showSongs: Boolean,
+    songRows: List<List<Song>>,
+    browseRows: List<List<BrowseItem>>,
     onPlaySong: (Song) -> Unit,
     onOpen: (BrowseItem) -> Unit,
     onSongMenu: (Song) -> Unit,
 ) {
-    val songs = results.mapNotNull { it.song() }
-    if (songs.size >= results.size / 2) {
-        songGrid(songs, onPlaySong, onSongMenu, keyPrefix = "fsong")
+    if (showSongs) {
+        songGrid(songRows, onPlaySong, onSongMenu, keyPrefix = "fsong")
         return
     }
-    val browse = results.filterIsInstance<SearchResult.Browse>().map { it.item }
-    items(browse.chunked(GridColumns), key = { row -> "frow:${row.first().browseId}" }) { row ->
+    items(
+        browseRows,
+        key = { row -> "frow:${row.first().browseId}" },
+        contentType = { "browseRow" },
+    ) { row ->
         TvGridRow(count = row.size) { index, cell ->
             val item = row[index]
             TvLockup(
@@ -391,12 +448,16 @@ private fun LazyListScope.filteredResults(
 }
 
 private fun LazyListScope.songGrid(
-    songs: List<Song>,
+    songRows: List<List<Song>>,
     onPlaySong: (Song) -> Unit,
     onSongMenu: (Song) -> Unit,
     keyPrefix: String,
 ) {
-    items(songs.chunked(3), key = { row -> "$keyPrefix:${row.first().videoId}" }) { row ->
+    items(
+        songRows,
+        key = { row -> "$keyPrefix:${row.first().videoId}" },
+        contentType = { "songRow" },
+    ) { row ->
         Row(
             modifier = Modifier.padding(horizontal = TvDimensions.SafeMarginHorizontal - 11.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),

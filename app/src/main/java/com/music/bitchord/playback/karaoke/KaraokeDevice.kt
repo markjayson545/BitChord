@@ -1,8 +1,10 @@
 package com.music.bitchord.playback.karaoke
 
 import android.app.ActivityManager
+import android.app.UiModeManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import com.music.bitchord.BuildConfig
@@ -68,6 +70,9 @@ object KaraokeDevice {
     /** What [install] found wanting in the hardware; empty is [mayRun]. */
     private var hardware: List<Shortfall> = emptyList()
 
+    /** True on Android TV devices; TV always uses [Engine.Vocals]. */
+    private var isTv = false
+
     /** The best speed timed so far and its threads, for [Shortfall.TooSlow]. */
     private var bestSpeed: Double? = null
     private var bestThreads = THREADS
@@ -106,7 +111,11 @@ object KaraokeDevice {
             if (cores < MIN_CORES) add(Shortfall.Cores(cores))
             if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) add(Shortfall.Not64Bit)
         }
-        mayRun = hardware.isEmpty()
+        val uiMode = context.getSystemService(UiModeManager::class.java)?.currentModeType
+        isTv = uiMode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            context.packageManager.hasSystemFeature("android.hardware.type.television")
+        mayRun = !isTv && hardware.isEmpty()
         val stored = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).also { prefs = it }
         // A verdict reached under older rules is forgotten once, whatever the version code: a
         // phone turned away by them (before the second try on more threads, or with the
@@ -187,6 +196,7 @@ object KaraokeDevice {
         _shortfalls.value = when {
             engine == Engine.Stems -> emptyList()
             hardware.isNotEmpty() -> hardware
+            isTv -> emptyList()
             else -> listOf(Shortfall.TooSlow(bestSpeed, bestThreads))
         }
     }

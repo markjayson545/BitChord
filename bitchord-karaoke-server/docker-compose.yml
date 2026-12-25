@@ -1,0 +1,34 @@
+services:
+  bitchord-karaoke-server:
+    build: .
+    container_name: bitchord-karaoke-server
+    ports:
+      - "${PORT:-8765}:${PORT:-8765}"
+    volumes:
+      - ./cache:/cache
+      - ./models:/models
+    environment:
+      - KARAOKE_BACKEND=${KARAOKE_BACKEND:-scnet_q8}
+      - KARAOKE_FORMAT=${KARAOKE_FORMAT:-opus}
+      - KARAOKE_DEVICE=${KARAOKE_DEVICE:-auto}
+      - INFERENCE_WORKERS=${INFERENCE_WORKERS:-0}
+      - GPU_MEM_LIMIT_MB=${GPU_MEM_LIMIT_MB:-2560}
+      - ORT_THREADS=${ORT_THREADS:-4}
+      - MAX_CACHE_GB=${MAX_CACHE_GB:-10}
+      - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-100}
+      - RESOLVE_TRACK_TITLES=${RESOLVE_TRACK_TITLES:-1}
+      - KARAOKE_API_TOKEN=${KARAOKE_API_TOKEN:-}
+      - PORT=${PORT:-8765}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped

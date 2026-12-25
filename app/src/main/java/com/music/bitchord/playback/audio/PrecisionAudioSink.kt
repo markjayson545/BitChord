@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.audio.AudioSink
@@ -74,6 +75,12 @@ class PrecisionAudioSink(
      * sink's to write; the spare stays quiet.
      */
     private val isAudible: () -> Boolean = { true },
+    /**
+     * Optional zero-FFT 4-channel dual-stem mixdown stage executed before [dspChain]
+     * and before configuring [delegate], so 4-ch Karaoke streams downmix cleanly to
+     * 2-ch stereo on both float and PCM16 routes and on stereo-only TV HALs.
+     */
+    val dualStemMix: DualStemMixProcessor? = null,
 ) : ForwardingAudioSink(delegate) {
 
     /** Whether the precision Float32 DSP path is currently active for the configured format. */
@@ -93,6 +100,9 @@ class PrecisionAudioSink(
         private set
 
     private var processCounter: Long = 0L
+
+    /** Whether [dualStemMix] is actively downmixing 4-ch frames to stereo for this stream. */
+    private var dualStemActive: Boolean = false
 
     /** Sample rate of the configured format, for timestamping split sub-blocks. */
     private var configuredSampleRate: Int = 0
@@ -142,40 +152,71 @@ class PrecisionAudioSink(
         val format = audioSinkConfig.format
         activeFormat = format
 
+        val useDualStem = isDualStemFormat(format)
         if (shouldActivatePrecision(format)) {
             val encoding = mapToPcmEncoding(format.pcmEncoding)
             if (encoding != null) {
                 val sampleRate = format.sampleRate
-                val channelCount = format.channelCount
+                val inputChannelCount = format.channelCount
+                val outputChannelCount = if (useDualStem) {
+                    DualStemMixProcessor.OUTPUT_CHANNELS
+                } else {
+                    inputChannelCount
+                }
 
-                // 1. Configure the Float32 DSP chain
-                dspChain.configure(sampleRate, channelCount)
+                if (useDualStem) {
+                    try {
+                        val mixer = requireNotNull(dualStemMix)
+                        mixer.configure(
+                            AudioProcessor.AudioFormat(sampleRate, inputChannelCount, format.pcmEncoding),
+                        )
+                        mixer.flush()
+                        dualStemActive = true
+                        Log.i(TAG, "DualStemMixProcessor enabled: ${inputChannelCount}ch -> ${outputChannelCount}ch @ ${sampleRate}Hz enc=${encoding.name}")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "DualStemMixProcessor configure failed", e)
+                        dualStemActive = false
+                    }
+                } else {
+                    dualStemActive = false
+                    dualStemMix?.reset()
+                }
+
+                val effectiveChannels = if (dualStemActive) DualStemMixProcessor.OUTPUT_CHANNELS else inputChannelCount
+
+                // 1. Configure the Float32 DSP chain on the post-mixdown channel count
+                dspChain.configure(sampleRate, effectiveChannels)
 
                 // 2. Ensure internal buffers are sized for max frames and channel count
-                ensureBuffers(channelCount)
+                ensureBuffers(effectiveChannels)
                 configuredSampleRate = sampleRate
 
-                // 3. Determine target output encoding
-                val floatFormat = format.buildUpon()
+                // 3. Determine target output encoding (probing stereo format when dual-stem is active)
+                val probeFormat = if (dualStemActive) {
+                    format.buildUpon().setChannelCount(effectiveChannels).build()
+                } else {
+                    format
+                }
+                val floatFormat = probeFormat.buildUpon()
                     .setPcmEncoding(C.ENCODING_PCM_FLOAT)
                     .build()
-                val pcm16Format = format.buildUpon()
+                val pcm16Format = probeFormat.buildUpon()
                     .setPcmEncoding(C.ENCODING_PCM_16BIT)
                     .build()
 
                 val targetEncoding = resolveTargetEncoding(
-                    preferred = preferredOutputEncodingProvider?.invoke(format),
+                    preferred = preferredOutputEncodingProvider?.invoke(probeFormat),
                     floatFormat = floatFormat,
                 )
 
                 // 4. Configure delegate DefaultAudioSink
-                val delegateFormat = format.buildUpon()
+                val delegateFormat = probeFormat.buildUpon()
                     .setPcmEncoding(targetEncoding.toMedia3PcmEncoding())
                     .build()
 
                 val delegateConfig = AudioSink.AudioSinkConfig.Builder(delegateFormat)
                     .setPreferredBufferSizeOverride(audioSinkConfig.preferredBufferSizeOverride)
-                    .setOutputChannelMapping(audioSinkConfig.outputChannelMapping)
+                    .setOutputChannelMapping(if (dualStemActive) null else audioSinkConfig.outputChannelMapping)
                     .setTimeline(audioSinkConfig.timeline)
                     .setMediaPeriodId(audioSinkConfig.mediaPeriodId)
                     .build()
@@ -190,7 +231,7 @@ class PrecisionAudioSink(
                         precisionActive = true,
                         inputEncoding = encoding.name,
                         sampleRate = sampleRate,
-                        channelCount = channelCount,
+                        channelCount = inputChannelCount,
                         targetOutputEncoding = targetEncoding.name,
                         enableFloatOutput = enableFloatOutput,
                         delegateEncoding = delegateFormat.pcmEncoding,
@@ -202,7 +243,7 @@ class PrecisionAudioSink(
                         try {
                             val fallbackPcm16Config = AudioSink.AudioSinkConfig.Builder(pcm16Format)
                                 .setPreferredBufferSizeOverride(audioSinkConfig.preferredBufferSizeOverride)
-                                .setOutputChannelMapping(audioSinkConfig.outputChannelMapping)
+                                .setOutputChannelMapping(if (dualStemActive) null else audioSinkConfig.outputChannelMapping)
                                 .setTimeline(audioSinkConfig.timeline)
                                 .setMediaPeriodId(audioSinkConfig.mediaPeriodId)
                                 .build()
@@ -215,7 +256,7 @@ class PrecisionAudioSink(
                                 precisionActive = true,
                                 inputEncoding = encoding.name,
                                 sampleRate = sampleRate,
-                                channelCount = channelCount,
+                                channelCount = inputChannelCount,
                                 targetOutputEncoding = PcmEncoding.PCM_16BIT.name,
                                 enableFloatOutput = enableFloatOutput,
                                 delegateEncoding = pcm16Format.pcmEncoding,
@@ -225,6 +266,8 @@ class PrecisionAudioSink(
                             // Delegate configuration failed completely; fall back safely
                         }
                     }
+                    dualStemActive = false
+                    dualStemMix?.reset()
                     isPrecisionActive = false
                     inputPcmEncoding = null
                     targetOutputEncoding = null
@@ -236,6 +279,8 @@ class PrecisionAudioSink(
         // or offload bitstream reaches here, in which case nothing of ours is
         // altering samples — but nothing of ours can vouch for them either, and
         // no DSP stage can run on a stream that was never decoded to PCM.
+        dualStemActive = false
+        dualStemMix?.reset()
         isPrecisionActive = false
         inputPcmEncoding = null
         targetOutputEncoding = null
@@ -283,8 +328,9 @@ class PrecisionAudioSink(
             encodedAccessUnitCount,
         )
 
-        val channelCount = audioBlock.channelCount
-        val bytesPerFrame = inEncoding.bytesPerFrame(channelCount)
+        val outputChannelCount = audioBlock.channelCount
+        val inputChannelCount = if (dualStemActive) DualStemMixProcessor.INPUT_CHANNELS else outputChannelCount
+        val bytesPerFrame = inEncoding.bytesPerFrame(inputChannelCount)
         if (bytesPerFrame <= 0) return true
         streaming = true
 
@@ -316,12 +362,28 @@ class PrecisionAudioSink(
             if (availableFrames <= 0) break
 
             val framesToRead = minOf(availableFrames, audioBlock.capacityFrames)
-            val decodedFrames = PcmBoundary.decode(
-                inputBuffer = inputBuffer,
-                encoding = inEncoding,
-                destinationBlock = audioBlock,
-                maxFrames = framesToRead,
-            )
+            val decodedFrames = if (dualStemActive) {
+                val mixer = requireNotNull(dualStemMix)
+                val savedLimit = inputBuffer.limit()
+                val sliceEnd = inputBuffer.position() + framesToRead * bytesPerFrame
+                inputBuffer.limit(sliceEnd)
+                mixer.queueInput(inputBuffer)
+                inputBuffer.limit(savedLimit)
+                val mixed = mixer.getOutput()
+                PcmBoundary.decode(
+                    inputBuffer = mixed,
+                    encoding = inEncoding,
+                    destinationBlock = audioBlock,
+                    maxFrames = framesToRead,
+                )
+            } else {
+                PcmBoundary.decode(
+                    inputBuffer = inputBuffer,
+                    encoding = inEncoding,
+                    destinationBlock = audioBlock,
+                    maxFrames = framesToRead,
+                )
+            }
             if (decodedFrames <= 0) break
 
             if (BuildConfig.DEBUG) {
@@ -445,6 +507,9 @@ class PrecisionAudioSink(
         if (isPrecisionActive) {
             dspChain.flush()
         }
+        if (dualStemActive) {
+            dualStemMix?.flush()
+        }
         delegate.flush()
     }
 
@@ -463,6 +528,8 @@ class PrecisionAudioSink(
         if (isPrecisionActive) {
             dspChain.reset()
         }
+        dualStemActive = false
+        dualStemMix?.reset()
         isPrecisionActive = false
         inputPcmEncoding = null
         targetOutputEncoding = null
@@ -522,10 +589,15 @@ class PrecisionAudioSink(
      */
     override fun getFormatSupport(format: Format): Int {
         if (shouldActivatePrecision(format)) {
-            val pcm16Format = format.buildUpon()
+            val probeFormat = if (isDualStemFormat(format)) {
+                format.buildUpon().setChannelCount(DualStemMixProcessor.OUTPUT_CHANNELS).build()
+            } else {
+                format
+            }
+            val pcm16Format = probeFormat.buildUpon()
                 .setPcmEncoding(C.ENCODING_PCM_16BIT)
                 .build()
-            val floatFormat = format.buildUpon()
+            val floatFormat = probeFormat.buildUpon()
                 .setPcmEncoding(C.ENCODING_PCM_FLOAT)
                 .build()
             val pcm16Playable =
@@ -548,6 +620,12 @@ class PrecisionAudioSink(
         }
         return delegate.getFormatSupport(format)
     }
+
+    private fun isDualStemFormat(format: Format): Boolean =
+        dualStemMix != null &&
+            dualStemMix.active &&
+            format.channelCount == DualStemMixProcessor.INPUT_CHANNELS &&
+            (format.pcmEncoding == C.ENCODING_PCM_16BIT || format.pcmEncoding == C.ENCODING_PCM_FLOAT)
 
     /**
      * Whether the delegate will open a genuine float AudioTrack for [floatFormat].

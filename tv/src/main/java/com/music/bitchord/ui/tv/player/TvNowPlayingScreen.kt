@@ -3,35 +3,46 @@ package com.music.bitchord.ui.tv.player
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.LikeState
@@ -39,10 +50,17 @@ import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.playback.PlayerState
+import com.music.bitchord.playback.karaoke.RemoteKaraokeClient
 import com.music.bitchord.playback.toggleAutoplay
 import com.music.bitchord.playback.toggleShuffle
 import com.music.bitchord.ui.MainViewModel
+import com.music.bitchord.ui.player.KaraokeStem
+import com.music.bitchord.ui.player.KaraokeStatus
+import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.dialogs.TvSongActionMenuDialog
+import com.music.bitchord.ui.tv.theme.TvGlass
+import com.music.bitchord.ui.tv.theme.TvType
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -85,6 +103,8 @@ fun TvNowPlayingScreen(
         return
     }
 
+    val perf = LocalTvPerformance.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isPlaying = playerState.isPlaying
 
@@ -97,13 +117,22 @@ fun TvNowPlayingScreen(
     val position = playerState.position
     val durationMs = playerState.durationMs
 
-    val lyrics by viewModel.lyrics.collectAsState()
-    val lyricsChecked by viewModel.lyricsChecked.collectAsState()
-    val likeOverrides by LikeState.overrides.collectAsState()
+    val lyrics by viewModel.lyrics.collectAsStateWithLifecycle()
+    val lyricsChecked by viewModel.lyricsChecked.collectAsStateWithLifecycle()
+    val likeOverrides by LikeState.overrides.collectAsStateWithLifecycle()
     val isLiked = likeOverrides[song.videoId] == LikeStatus.LIKE
-    val shuffle by com.music.bitchord.playback.QueueShuffle.enabled.collectAsState()
-    val autoplay by AppSettings.autoplay.collectAsState()
-    val playerStyle by TvSettings.tvPlayerStyle.collectAsState()
+    val shuffle by com.music.bitchord.playback.QueueShuffle.enabled.collectAsStateWithLifecycle()
+    val autoplay by AppSettings.autoplay.collectAsStateWithLifecycle()
+    val playerStyle by TvSettings.tvPlayerStyle.collectAsStateWithLifecycle()
+    val karaokeFeature by AppSettings.karaokeFeature.collectAsStateWithLifecycle()
+    val karaokeEnabled by AppSettings.karaokeEnabled.collectAsStateWithLifecycle()
+    val karaokeMix by AppSettings.karaokeMix.collectAsStateWithLifecycle()
+    val karaokeStatus by AppSettings.karaokeStatus.collectAsStateWithLifecycle()
+    val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
+    val remoteProgress by RemoteKaraokeClient.progress.collectAsStateWithLifecycle()
+    val remoteError by RemoteKaraokeClient.lastError.collectAsStateWithLifecycle()
+    val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
+    val karaokeAvailable = karaokeFeature && hasRemoteKaraoke
 
     LaunchedEffect(song.videoId, durationMs) {
         viewModel.loadLyrics(
@@ -118,6 +147,9 @@ fun TvNowPlayingScreen(
     var lyricsHidden by rememberSaveable { mutableStateOf(false) }
     val hasLyrics = !lyrics.isNullOrEmpty()
     val showLyrics = hasLyrics && !lyricsHidden
+    LaunchedEffect(karaokeEnabled, hasLyrics) {
+        if (karaokeEnabled && hasLyrics) lyricsHidden = false
+    }
 
     var controlsVisible by remember { mutableStateOf(true) }
     var upNextOpen by remember { mutableStateOf(false) }
@@ -166,6 +198,26 @@ fun TvNowPlayingScreen(
     val hideControls: () -> Unit = {
         upNextOpen = false
         controlsVisible = false
+    }
+    val toggleKaraoke: () -> Unit = {
+        if (karaokeAvailable) {
+            val enable = !karaokeEnabled
+            if (enable && hasLyrics) {
+                lyricsHidden = false
+            }
+            AppSettings.karaokeEnabled.value = enable
+            lastInput = System.nanoTime()
+        }
+    }
+    val adjustVocals: (Float) -> Unit = { delta ->
+        val next = ((karaokeMix.vocals + delta) * 10f).roundToInt().coerceIn(0, 10) / 10f
+        AppSettings.setKaraokeLevel(KaraokeStem.Vocals, next)
+        lastInput = System.nanoTime()
+    }
+    val toggleMuteVocals: () -> Unit = {
+        val next = if (karaokeMix.vocals > 0.05f) 0f else 0.2f
+        AppSettings.setKaraokeLevel(KaraokeStem.Vocals, next)
+        lastInput = System.nanoTime()
     }
 
     // The transport steps away after a few idle seconds — never while Up Next
@@ -242,7 +294,11 @@ fun TvNowPlayingScreen(
                 .focusable(),
         )
 
-        val dim by animateFloatAsState(if (upNextOpen) 0.12f else 1f, tween(280), label = "stageDim")
+        val dim by if (perf.reduceAnimation) {
+            rememberUpdatedState(if (upNextOpen) 0.12f else 1f)
+        } else {
+            animateFloatAsState(if (upNextOpen) 0.12f else 1f, tween(280), label = "stageDim")
+        }
         TvNowPlayingStage(
             song = song,
             isPlaying = isPlaying,
@@ -257,8 +313,8 @@ fun TvNowPlayingScreen(
 
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = fadeIn(tween(240)) + slideInVertically(tween(320)) { it / 6 },
-            exit = fadeOut(tween(320)) + slideOutVertically(tween(320)) { it / 6 },
+            enter = if (perf.reduceAnimation) EnterTransition.None else fadeIn(tween(240)) + slideInVertically(tween(320)) { it / 6 },
+            exit = if (perf.reduceAnimation) ExitTransition.None else fadeOut(tween(320)) + slideOutVertically(tween(320)) { it / 6 },
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             TvTransport(
@@ -271,6 +327,12 @@ fun TvNowPlayingScreen(
                 isLiked = isLiked,
                 lyricsAvailable = hasLyrics,
                 lyricsOn = showLyrics,
+                karaokeAvailable = karaokeAvailable,
+                karaokeOn = karaokeEnabled,
+                vocalLevel = karaokeMix.vocals,
+                karaokeStatus = karaokeStatus,
+                remoteProgress = remoteProgress,
+                remoteError = remoteError,
                 upNextOpen = upNextOpen,
                 scrubberFocus = scrubberFocus,
                 onScrub = scrubBy,
@@ -280,6 +342,9 @@ fun TvNowPlayingScreen(
                 onOpenUpNext = { upNextOpen = true },
                 onToggleLike = { viewModel.toggleLike(song.videoId) },
                 onToggleLyrics = { lyricsHidden = !lyricsHidden },
+                onToggleKaraoke = toggleKaraoke,
+                onAdjustVocals = adjustVocals,
+                onToggleMuteVocals = toggleMuteVocals,
                 onToggleUpNext = { upNextOpen = !upNextOpen },
                 onMore = { sheet = PlayerSheet.Menu },
                 upNext = {
@@ -310,6 +375,30 @@ fun TvNowPlayingScreen(
                     )
                 },
             )
+        }
+
+        if (!controlsVisible && karaokeEnabled) {
+            val statusText = tvKaraokeStatusText(
+                status = karaokeStatus,
+                remoteProgress = remoteProgress,
+                remoteError = remoteError,
+            )
+            if (statusText != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 24.dp, end = 45.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.Black.copy(alpha = 0.58f))
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "Karaoke · $statusText",
+                        style = TvType.Caption,
+                        color = TvGlass.TextPrimary,
+                    )
+                }
+            }
         }
 
         TvFlashGlyph(

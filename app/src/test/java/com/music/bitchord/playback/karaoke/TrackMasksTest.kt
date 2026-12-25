@@ -87,4 +87,33 @@ class TrackMasksTest {
         // Sink bin 1000 at 48 kHz is model bin round(1000 * 48000 / 44100) = 1088.
         assertEquals(1088 % 200 / 255f, into[1000], 1e-6f)
     }
+
+    @Test
+    fun `fast-paths compact vocalsOnly stems with exact shares across sample rates`() {
+        val raw = ByteArray(StemSeparator.CHANNELS * bins * frames) { 0 }.also { m ->
+            for (b in 0 until bins) m[b * frames + 0] = (b % 200).toByte()
+        }
+        val stems = StemSeparator.Stems(raw, frames, vocalsOnly = true)
+        val masks = TrackMasks { TrackMasks.Result.Ready(Window(0.5, stems)) }
+        masks.step()
+        val into = FloatArray(StemSeparator.STEMS * bins) { -1f }
+        assertTrue(masks.sharesAt(24_000, 48_000, 0, into))
+        // Sink bin 1000 at 48 kHz maps to model bin round(1000 * 48000 / 44100) = 1088.
+        val expectedVocal = (1088 % 200) / 255f
+        assertEquals(0f, into[StemSeparator.DRUMS * bins + 1000], 1e-6f)
+        assertEquals(0f, into[StemSeparator.BASS * bins + 1000], 1e-6f)
+        assertEquals(expectedVocal, into[StemSeparator.VOCALS * bins + 1000], 1e-6f)
+        assertEquals((255 - (1088 % 200)) / 255f, into[StemSeparator.OTHER * bins + 1000], 1e-6f)
+    }
+
+    @Test
+    fun `respects custom lookaheadWindows limit`() {
+        val asked = mutableListOf<Int>()
+        val masks = TrackMasks(lookaheadWindows = 2) { index ->
+            asked += index
+            TrackMasks.Result.Ready(window(index))
+        }
+        repeat(5) { masks.step() }
+        assertEquals(listOf(0, 1), asked)
+    }
 }

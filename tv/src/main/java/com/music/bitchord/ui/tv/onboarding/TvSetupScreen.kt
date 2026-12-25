@@ -33,7 +33,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,10 +42,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
+import com.music.bitchord.playback.smart.AutomixModels
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.tv.TvAppMark
 import com.music.bitchord.ui.tv.audio.TvSpatialAudioEngine
@@ -203,8 +205,8 @@ private fun TvSetupButton(text: String, initialFocus: Boolean = false, onClick: 
 
 @Composable
 private fun TvSignInStep(viewModel: MainViewModel, onContinue: () -> Unit) {
-    val signedIn by viewModel.signedIn.collectAsState()
-    val account by viewModel.account.collectAsState()
+    val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
+    val account by viewModel.account.collectAsStateWithLifecycle()
     var signingIn by remember { mutableStateOf(false) }
 
     // Signing in from here moves on by itself once it lands.
@@ -240,10 +242,11 @@ private fun TvSignInStep(viewModel: MainViewModel, onContinue: () -> Unit) {
 
 @Composable
 private fun TvPreferencesStep(onContinue: () -> Unit) {
-    val lyrics by AppSettings.syncedLyrics.collectAsState()
-    val canvas by AppSettings.animatedCanvas.collectAsState()
-    val automix by AppSettings.smartFadeEnabled.collectAsState()
-    val spatial by TvSettings.spatialAudioEnabled.collectAsState()
+    val context = LocalContext.current
+    val lyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
+    val canvas by AppSettings.animatedCanvas.collectAsStateWithLifecycle()
+    val automix by AppSettings.smartFadeEnabled.collectAsStateWithLifecycle()
+    val spatial by TvSettings.spatialAudioEnabled.collectAsStateWithLifecycle()
 
     TvSetupPage(
         title = "Listening",
@@ -267,7 +270,13 @@ private fun TvPreferencesStep(onContinue: () -> Unit) {
                 TvListRow(
                     title = "Automix",
                     value = if (automix) "On" else "Off",
-                    onClick = { AppSettings.setSmartFadeEnabled(!automix) },
+                    onClick = {
+                        val enable = !automix
+                        if (enable) {
+                            AutomixModels.install(context.applicationContext)
+                        }
+                        AppSettings.setSmartFadeEnabled(enable)
+                    },
                 )
                 TvListRow(
                     title = "Spatial Audio",

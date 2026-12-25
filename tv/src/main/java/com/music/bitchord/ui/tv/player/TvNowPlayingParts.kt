@@ -16,7 +16,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -35,25 +34,26 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.focus.FocusRequester
@@ -70,7 +70,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,6 +91,7 @@ import com.music.bitchord.data.canvas.CanvasSource
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.playback.PlaybackPosition
 import com.music.bitchord.sharedui.resources.Res
 import com.music.bitchord.sharedui.resources.ic_dolby_atmos
@@ -97,8 +103,10 @@ import com.music.bitchord.ui.icons.BitChordIcons
 import com.music.bitchord.data.settings.TvPlayerStyle
 import com.music.bitchord.ui.player.ArtworkMeshBackdrop
 import com.music.bitchord.ui.player.CanvasArtworkPlayer
+import com.music.bitchord.ui.player.KaraokeStatus
 import com.music.bitchord.ui.player.SyncedLyricsPanel
 import com.music.bitchord.ui.player.rememberArtworkMesh
+import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvArtwork
 import com.music.bitchord.ui.tv.components.TvButton
@@ -109,10 +117,12 @@ import com.music.bitchord.ui.tv.components.tvInitialFocus
 import com.music.bitchord.ui.tv.components.tvLift
 import com.music.bitchord.ui.tv.components.tvPlatter
 import com.music.bitchord.ui.tv.theme.TvGlass
+import com.music.bitchord.ui.tv.theme.TvThemeColors
 import com.music.bitchord.ui.tv.theme.TvType
 import kotlinx.coroutines.delay
 import org.jetbrains.compose.resources.painterResource
 import java.util.Locale
+import kotlin.math.roundToInt
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Backdrop
@@ -128,8 +138,13 @@ fun TvPlayerBackground(
     style: TvPlayerStyle,
     modifier: Modifier = Modifier,
 ) {
+    val perf = LocalTvPerformance.current
     if (style == TvPlayerStyle.AMOLED) {
         Box(modifier = modifier.fillMaxSize().background(Color.Black))
+        return
+    }
+    if (perf.reduceDynamicBlur || perf.isLowRam) {
+        Box(modifier = modifier.fillMaxSize().background(TvThemeColors.current.canvasBottom))
         return
     }
     val mesh = rememberArtworkMesh(imageUrl = artworkUrl)
@@ -167,22 +182,46 @@ internal fun TvNowPlayingStage(
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val perf = LocalTvPerformance.current
     // While the transport is up the lyrics fade out above it rather than run under it.
-    val underControls by animateFloatAsState(if (controlsVisible) 1f else 0f, tween(320), label = "lyricsFade")
-    val canvasEnabled by AppSettings.animatedCanvas.collectAsState()
-    val disableSpotifyCanvas by AppSettings.disableSpotifyCanvas.collectAsState()
-    var canvas by remember(song.videoId) { mutableStateOf<CanvasArtwork?>(null) }
-    LaunchedEffect(song.videoId, canvasEnabled, disableSpotifyCanvas) {
-        canvas = null
-        canvas = if (canvasEnabled) CanvasRepository.canvasFor(song) else null
+    val underControls by if (perf.reduceAnimation) {
+        rememberUpdatedState(if (controlsVisible) 1f else 0f)
+    } else {
+        animateFloatAsState(if (controlsVisible) 1f else 0f, tween(320), label = "lyricsFade")
     }
-    val side by animateFloatAsState(if (showLyrics) 1f else 0f, tween(520), label = "artToSide")
+    val canvasEnabled by AppSettings.animatedCanvas.collectAsStateWithLifecycle()
+    val lyricsCanvasEnabled by TvSettings.tvLyricsCanvasEnabled.collectAsStateWithLifecycle()
+    val disableSpotifyCanvas by AppSettings.disableSpotifyCanvas.collectAsStateWithLifecycle()
+    val karaokeEnabled by AppSettings.karaokeEnabled.collectAsStateWithLifecycle()
+    val allowCanvas = canvasEnabled && !perf.isLowRam && !perf.reduceAnimation && !karaokeEnabled
+    val showCanvas = allowCanvas && (!showLyrics || lyricsCanvasEnabled)
+    var canvas by remember(song.videoId) { mutableStateOf<CanvasArtwork?>(null) }
+    LaunchedEffect(song.videoId, allowCanvas, disableSpotifyCanvas) {
+        canvas = null
+        canvas = if (allowCanvas) CanvasRepository.canvasFor(song) else null
+    }
+    val side by if (perf.reduceAnimation) {
+        rememberUpdatedState(if (showLyrics) 1f else 0f)
+    } else {
+        animateFloatAsState(if (showLyrics) 1f else 0f, tween(520), label = "artToSide")
+    }
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    val configuration = LocalConfiguration.current
+    val uiScale by TvSettings.tvUiScale.collectAsStateWithLifecycle()
+    val safeScale = uiScale.coerceAtLeast(0.5f)
+    val maxWidth = (configuration.screenWidthDp / safeScale).dp
+    val maxHeight = (configuration.screenHeightDp / safeScale).dp
+
+    Box(modifier = modifier.fillMaxSize()) {
         val centredSize = (maxHeight * 0.62f).coerceAtMost(320.dp)
         val sideSize = (maxHeight * 0.54f).coerceAtMost(272.dp)
         val sideStart = 51.dp
-        val lift = 21.dp // sit a little above centre, clear of the transport
+        val liftTarget = if (karaokeEnabled && controlsVisible) 48.dp else 21.dp
+        val lift by if (perf.reduceAnimation) {
+            rememberUpdatedState(liftTarget)
+        } else {
+            animateDpAsState(liftTarget, tween(240), label = "artLift")
+        }
         val centredX = (maxWidth - centredSize) / 2
         val centredY = (maxHeight - centredSize) / 2 - lift
         val sideY = (maxHeight - sideSize) / 2 - lift
@@ -199,20 +238,26 @@ internal fun TvNowPlayingStage(
                     scaleY = scale
                     translationX = lerp(0f, (sideStart - centredX).toPx(), side)
                     translationY = lerp(0f, (sideY - centredY).toPx(), side)
-                    shadowElevation = 29.dp.toPx()
+                    shadowElevation = if (perf.shadowsEnabled) 29.dp.toPx() else 0f
                     this.shape = shape
                     clip = true
                 },
         ) {
             TvArtwork(url = song.thumbnailUrl, px = 720, shape = RectangleShape, modifier = Modifier.fillMaxSize())
-            canvas?.takeIf { !disableSpotifyCanvas || it.source != CanvasSource.SPOTIFY }?.let {
-                CanvasArtworkPlayer(canvas = it, isPlaying = isPlaying, modifier = Modifier.fillMaxSize())
+            if (showCanvas) {
+                canvas?.takeIf { !disableSpotifyCanvas || it.source != CanvasSource.SPOTIFY }?.let {
+                    CanvasArtworkPlayer(canvas = it, isPlaying = isPlaying, modifier = Modifier.fillMaxSize())
+                }
             }
         }
 
         // With the transport away, the song is named under the cover: the title and
         // artist the transport carries, riding the same glide to the side.
-        val captionShown by animateFloatAsState(if (controlsVisible) 0f else 1f, tween(320), label = "captionFade")
+        val captionShown by if (perf.reduceAnimation) {
+            rememberUpdatedState(if (controlsVisible) 0f else 1f)
+        } else {
+            animateFloatAsState(if (controlsVisible) 0f else 1f, tween(320), label = "captionFade")
+        }
         if (captionShown > 0f) {
             val captionGap = 14.dp
             val sideCaptionY = sideY + sideSize + captionGap
@@ -253,6 +298,7 @@ internal fun TvNowPlayingStage(
         }
 
         if (showLyrics || side > 0f) {
+            val useOffscreenMask = perf.offscreenMasksEnabled && !karaokeEnabled && underControls > 0f
             Box(
                 modifier = Modifier
                     .padding(start = sideStart + sideSize + 51.dp, end = 38.dp)
@@ -261,20 +307,27 @@ internal fun TvNowPlayingStage(
                         alpha = side
                         // Offscreen only while the mask is in use; otherwise the
                         // lyrics draw straight to the screen as usual.
-                        compositingStrategy = if (underControls > 0f) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                        compositingStrategy = if (useOffscreenMask) CompositingStrategy.Offscreen else CompositingStrategy.Auto
                     }
-                    .drawWithContent {
-                        drawContent()
-                        if (underControls > 0f) {
-                            drawRect(
-                                brush = Brush.verticalGradient(
-                                    0f to Color.Black,
-                                    0.56f to Color.Black,
-                                    0.74f to Color.Black.copy(alpha = 1f - underControls),
-                                    1f to Color.Black.copy(alpha = 1f - underControls),
-                                ),
-                                blendMode = BlendMode.DstIn,
+                    .drawWithCache {
+                        val maskBrush = if (useOffscreenMask) {
+                            Brush.verticalGradient(
+                                0f to Color.Black,
+                                0.56f to Color.Black,
+                                0.74f to Color.Black.copy(alpha = 1f - underControls),
+                                1f to Color.Black.copy(alpha = 1f - underControls),
                             )
+                        } else {
+                            null
+                        }
+                        onDrawWithContent {
+                            drawContent()
+                            if (maskBrush != null) {
+                                drawRect(
+                                    brush = maskBrush,
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
                         }
                     },
             ) {
@@ -330,6 +383,12 @@ internal fun TvTransport(
     isLiked: Boolean,
     lyricsAvailable: Boolean,
     lyricsOn: Boolean,
+    karaokeAvailable: Boolean = false,
+    karaokeOn: Boolean = false,
+    vocalLevel: Float = 0.2f,
+    karaokeStatus: KaraokeStatus = KaraokeStatus.Off,
+    remoteProgress: Float? = null,
+    remoteError: String? = null,
     upNextOpen: Boolean,
     scrubberFocus: FocusRequester,
     onScrub: (Long) -> Unit,
@@ -337,16 +396,24 @@ internal fun TvTransport(
     onOpenUpNext: () -> Unit,
     onToggleLike: () -> Unit,
     onToggleLyrics: () -> Unit,
+    onToggleKaraoke: () -> Unit = {},
+    onAdjustVocals: (Float) -> Unit = {},
+    onToggleMuteVocals: () -> Unit = {},
     onToggleUpNext: () -> Unit,
     onMore: () -> Unit,
     upNext: @Composable () -> Unit,
 ) {
-    val showStats by AppSettings.showNerdStats.collectAsState()
+    val showStats by AppSettings.showNerdStats.collectAsStateWithLifecycle()
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .drawBehind { drawRect(TransportScrim) }
-            .padding(start = 45.dp, end = 45.dp, top = 77.dp, bottom = 24.dp),
+            .padding(
+                start = 45.dp,
+                end = 45.dp,
+                top = if (karaokeAvailable && karaokeOn) 52.dp else 77.dp,
+                bottom = 24.dp,
+            ),
     ) {
         Row(verticalAlignment = Alignment.Bottom) {
             Column(modifier = Modifier.weight(1f)) {
@@ -379,6 +446,14 @@ internal fun TvTransport(
                     enabled = lyricsAvailable,
                     onClick = onToggleLyrics,
                 )
+                if (karaokeAvailable) {
+                    TvTransportButton(
+                        icon = Icons.Rounded.Mic,
+                        contentDescription = if (karaokeOn) "Turn Off Karaoke" else "Turn On Karaoke",
+                        active = karaokeOn,
+                        onClick = onToggleKaraoke,
+                    )
+                }
                 TvTransportButton(
                     icon = BitChordIcons.Queue,
                     contentDescription = "Up Next",
@@ -391,6 +466,23 @@ internal fun TvTransport(
                     onClick = onMore,
                 )
             }
+        }
+        AnimatedVisibility(
+            visible = karaokeAvailable && karaokeOn,
+            enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(140)),
+        ) {
+            TvKaraokeBar(
+                vocalLevel = vocalLevel,
+                statusText = tvKaraokeStatusText(
+                    status = karaokeStatus,
+                    remoteProgress = remoteProgress,
+                    remoteError = remoteError,
+                ),
+                onAdjustVocals = onAdjustVocals,
+                onToggleMuteVocals = onToggleMuteVocals,
+                modifier = Modifier.padding(top = 12.dp),
+            )
         }
         Spacer(modifier = Modifier.height(16.dp))
         TvScrubber(
@@ -413,6 +505,106 @@ internal fun TvTransport(
                 Spacer(modifier = Modifier.height(18.dp))
                 upNext()
             }
+        }
+    }
+}
+
+internal fun tvKaraokeStatusText(
+    status: KaraokeStatus,
+    remoteProgress: Float? = null,
+    remoteError: String? = null,
+): String? = when (status) {
+    KaraokeStatus.Preparing -> {
+        if (remoteProgress != null && remoteProgress > 0f) {
+            "Separating vocals on server… ${(remoteProgress * 100f).toInt()}%"
+        } else {
+            "Separating vocals on server…"
+        }
+    }
+    KaraokeStatus.Failed -> remoteError ?: "Karaoke server unavailable"
+    KaraokeStatus.NotOnThisOutput -> "Bit-perfect output — bypassed"
+    else -> null
+}
+
+/** D-pad focusable vocals level control: Left/Right adjust in 10% steps, Select mutes/restores. */
+@Composable
+private fun TvKaraokeBar(
+    vocalLevel: Float,
+    statusText: String?,
+    onAdjustVocals: (Float) -> Unit,
+    onToggleMuteVocals: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val contentColor = if (focused) TvGlass.OnPlatter else TvGlass.TextPrimary
+    val secondaryColor = if (focused) TvGlass.OnPlatter.copy(alpha = 0.72f) else TvGlass.TextSecondary
+    val clamped = vocalLevel.coerceIn(0f, 1f)
+    val percent = (clamped * 100f).roundToInt()
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .tvLift(interaction, RoundedCornerShape(10.dp), focusedScale = 1.01f, elevation = 8.dp)
+            .tvPlatter(interaction, resting = TvGlass.Fill)
+            .onKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                when (event.nativeKeyEvent.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> { onAdjustVocals(-0.1f); true }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> { onAdjustVocals(0.1f); true }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        onToggleMuteVocals(); true
+                    }
+                    else -> false
+                }
+            }
+            .focusable(interactionSource = interaction)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Mic,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = "Vocals",
+            style = TvType.Caption.copy(fontWeight = FontWeight.W600),
+            color = contentColor,
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(6.dp)
+                .drawBehind {
+                    val radius = CornerRadius(size.height / 2f)
+                    drawRoundRect(
+                        color = if (focused) Color.Black.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.22f),
+                        size = size,
+                        cornerRadius = radius,
+                    )
+                    drawRoundRect(
+                        color = contentColor,
+                        size = Size(size.width * clamped, size.height),
+                        cornerRadius = radius,
+                    )
+                },
+        )
+        Text(
+            text = "$percent%",
+            style = TvType.Caption.copy(fontWeight = FontWeight.W600),
+            color = contentColor,
+        )
+        if (!statusText.isNullOrBlank()) {
+            Text(
+                text = "· $statusText",
+                style = TvType.Caption,
+                color = secondaryColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -479,13 +671,31 @@ private fun TvScrubber(
     onSelect: () -> Unit,
     onDown: () -> Unit,
 ) {
+    val perf = LocalTvPerformance.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val frame = remember { mutableLongStateOf(0L) }
-    LaunchedEffect(isPlaying) {
-        if (isPlaying) while (true) withFrameNanos { frame.longValue = it }
+    LaunchedEffect(isPlaying, lifecycleOwner, perf.reduceAnimation, perf.isLowRam) {
+        if (!isPlaying) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (perf.reduceAnimation || perf.isLowRam) {
+                while (true) {
+                    delay(250L)
+                    frame.longValue = System.nanoTime()
+                }
+            } else {
+                while (true) {
+                    withFrameNanos { frame.longValue = it }
+                }
+            }
+        }
     }
-    val thickness by animateDpAsState(if (focused) 6.dp else 4.dp, tween(160), label = "scrubThickness")
+    val thickness by if (perf.reduceAnimation) {
+        rememberUpdatedState(if (focused) 6.dp else 4.dp)
+    } else {
+        animateDpAsState(if (focused) 6.dp else 4.dp, tween(160), label = "scrubThickness")
+    }
 
     Column {
         Box(
@@ -594,7 +804,7 @@ internal fun formatClock(ms: Long): String {
  */
 @Composable
 private fun TvQualityLine(showStats: Boolean, modifier: Modifier = Modifier) {
-    val snapshot by NerdStats.current.collectAsState()
+    val snapshot by NerdStats.current.collectAsStateWithLifecycle()
     val stats = snapshot ?: return
     val label = when {
         stats.isDolbyAtmos -> "Dolby Atmos"

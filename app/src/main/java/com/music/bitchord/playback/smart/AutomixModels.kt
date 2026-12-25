@@ -107,6 +107,9 @@ object AutomixModels {
     private val _state = MutableStateFlow<State>(State.Missing)
     val state: StateFlow<State> = _state.asStateFlow()
 
+    private val _vocalsReady = MutableStateFlow(false)
+    val vocalsReady: StateFlow<Boolean> = _vocalsReady.asStateFlow()
+
     private const val TAG = "AutomixModels"
 
     /** After a failed fetch, how long an analysis pass waits before trying again on its own. */
@@ -125,9 +128,10 @@ object AutomixModels {
     fun install(context: Context) {
         synchronized(lock) {
             if (filesDir != null) return
-            filesDir = context.applicationContext.filesDir
+            val appContext = runCatching { context.applicationContext }.getOrNull() ?: return
+            filesDir = appContext.filesDir
         }
-        if (wanted().all(::isPresent)) _state.value = State.Ready
+        settle()
         scope.launch {
             AppSettings.smartFadeEnabled.collect { on ->
                 // Switching Automix on is the user asking for it now, so a
@@ -147,7 +151,12 @@ object AutomixModels {
     fun path(model: Model): String {
         val file = fileFor(model) ?: throw FileNotFoundException("AutomixModels.install was never called")
         if (isPresent(model)) return file.absolutePath
-        request(if (model == STEMS) listOf(STEMS) else AUTOMIX, force = false)
+        val toFetch = when {
+            model == STEMS -> listOf(STEMS)
+            model == VOCALS && !AppSettings.smartFadeEnabled.value -> listOf(VOCALS)
+            else -> AUTOMIX
+        }
+        request(toFetch, force = false)
         throw FileNotFoundException("${model.fileName} has not been downloaded yet")
     }
 
@@ -173,6 +182,16 @@ object AutomixModels {
         }
     }
 
+    fun deleteVocals(): Boolean {
+        synchronized(lock) {
+            if (job?.isActive == true) return false
+            deleteFiles(listOf(VOCALS))
+            settle()
+        }
+        Log.i(TAG, "Vocal model deleted")
+        return true
+    }
+
     /**
      * Settings' Delete: removes every model (and any half-finished download)
      * to free the space. Refused while a download is running. The caller turns
@@ -184,6 +203,7 @@ object AutomixModels {
             deleteFiles(EVERY)
             failedAt = 0L
             _state.value = State.Missing
+            _vocalsReady.value = false
         }
         Log.i(TAG, "Automix and Karaoke models deleted")
         return true
@@ -201,6 +221,7 @@ object AutomixModels {
     /** The state for what is on disk now, with nothing fetching. */
     private fun settle() {
         _state.value = if (wanted().all(::isPresent)) State.Ready else State.Missing
+        _vocalsReady.value = isPresent(VOCALS)
     }
 
     private fun fileFor(model: Model): File? = filesDir?.let { File(it, model.fileName) }

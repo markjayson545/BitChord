@@ -1,12 +1,20 @@
 package com.music.bitchord.data.canvas
 
+import android.app.ActivityManager
+import android.app.UiModeManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 
 /**
@@ -39,16 +47,40 @@ object CanvasCache {
      * a library. [SimpleCache]'s own evictor reclaims the rest.
      */
     private const val CACHE_LIMIT_BYTES = 150L * 1024 * 1024
+    private const val TV_CACHE_LIMIT_BYTES = 40L * 1024 * 1024
+    private const val TV_LOW_RAM_CACHE_LIMIT_BYTES = 20L * 1024 * 1024
 
+    private val lock = Any()
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
     private lateinit var cache: SimpleCache
+
+    /** Records applicationContext early so lazy callers can initialize on demand. */
+    fun prepare(context: Context) {
+        appContext = context.applicationContext
+    }
 
     /** Opened once per process, alongside [com.music.bitchord.playback.AudioCache.init]. */
     fun init(context: Context) {
-        cache = SimpleCache(
-            File(context.cacheDir, "canvas"),
-            LeastRecentlyUsedCacheEvictor(CACHE_LIMIT_BYTES),
-            StandaloneDatabaseProvider(context),
-        )
+        val app = context.applicationContext
+        appContext = app
+        synchronized(lock) {
+            if (::cache.isInitialized) return
+            val limitBytes = when {
+                isTvDevice(app) && isLowRamDevice(app) -> TV_LOW_RAM_CACHE_LIMIT_BYTES
+                isTvDevice(app) -> TV_CACHE_LIMIT_BYTES
+                else -> CACHE_LIMIT_BYTES
+            }
+            cache = SimpleCache(
+                File(app.cacheDir, "canvas"),
+                LeastRecentlyUsedCacheEvictor(limitBytes),
+                StandaloneDatabaseProvider(app),
+            )
+        }
     }
 
     /**
@@ -58,9 +90,34 @@ object CanvasCache {
      * plain streaming rather than surfacing as a playback error, the same
      * choice [com.music.bitchord.playback.AudioCache] makes for audio.
      */
-    fun dataSourceFactory(upstream: DataSource.Factory): DataSource.Factory =
-        CacheDataSource.Factory()
+    fun dataSourceFactory(upstream: DataSource.Factory): DataSource.Factory {
+        if (!::cache.isInitialized) {
+            appContext?.let(::init)
+        }
+        if (!::cache.isInitialized) return upstream
+        return CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+
+    /** Removes all cached canvas clips on [Dispatchers.IO]. */
+    fun clear() {
+        if (!::cache.isInitialized) return
+        scope.launch {
+            cache.keys.toList().forEach { key ->
+                runCatching { cache.removeResource(key) }
+            }
+        }
+    }
+
+    private fun isTvDevice(context: Context): Boolean {
+        val uiMode = context.getSystemService(UiModeManager::class.java)?.currentModeType
+        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            context.packageManager.hasSystemFeature("android.hardware.type.television")
+    }
+
+    private fun isLowRamDevice(context: Context): Boolean =
+        context.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
 }

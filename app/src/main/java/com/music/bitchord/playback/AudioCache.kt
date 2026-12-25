@@ -1,6 +1,9 @@
 package com.music.bitchord.playback
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.MediaDataSource
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -236,9 +239,16 @@ object AudioCache {
     fun init(context: Context) {
         appContext = context.applicationContext
         evictor.maxBytes = AppSettings.audioCacheLimitBytes.value
-        val dir = File(context.noBackupFilesDir, CACHE_DIR_NAME)
         val databaseProvider = StandaloneDatabaseProvider(context)
-        migrateFromCacheDir(File(context.cacheDir, LEGACY_CACHE_DIR_NAME), dir, databaseProvider)
+        val dir = if (isTvDevice(context)) {
+            File(context.cacheDir, CACHE_DIR_NAME).also { tvDir ->
+                migrateToCacheDir(File(context.noBackupFilesDir, CACHE_DIR_NAME), tvDir, databaseProvider)
+            }
+        } else {
+            File(context.noBackupFilesDir, CACHE_DIR_NAME).also { phoneDir ->
+                migrateFromCacheDir(File(context.cacheDir, LEGACY_CACHE_DIR_NAME), phoneDir, databaseProvider)
+            }
+        }
         cache = SimpleCache(dir, evictor, databaseProvider)
         // Builds before album/explicit/video-aware and credit-aware matching
         // may have cached a completely different recording under a YouTube
@@ -298,6 +308,34 @@ object AudioCache {
         runCatching { SimpleCache.delete(legacy, databaseProvider) }
             .onFailure { legacy.deleteRecursively() }
     }
+
+    /**
+     * Moves a TV cache left in `noBackupFilesDir` by an older build into `cacheDir`
+     * so the Android TV storage manager can reclaim it under storage pressure.
+     */
+    private fun migrateToCacheDir(legacy: File, dir: File, databaseProvider: StandaloneDatabaseProvider) {
+        if (!legacy.isDirectory) return
+        if (!dir.exists()) {
+            dir.parentFile?.mkdirs()
+            if (legacy.renameTo(dir)) {
+                TrackLog.d(TAG, "moved the TV song cache into cacheDir")
+                return
+            }
+        }
+        runCatching { SimpleCache.delete(legacy, databaseProvider) }
+            .onFailure { legacy.deleteRecursively() }
+    }
+
+    private fun isTvDevice(context: Context): Boolean {
+        val uiMode = context.getSystemService(UiModeManager::class.java)?.currentModeType
+        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            context.packageManager.hasSystemFeature("android.hardware.type.television")
+    }
+
+    /** Bytes currently held by the audio cache on disk. */
+    fun usedBytes(): Long =
+        if (::cache.isInitialized) runCatching { cache.cacheSpace }.getOrDefault(0L) else 0L
 
     /** Drops everything on disk. The listener asked; no grace period. */
     fun clear(onComplete: () -> Unit = {}) {
@@ -1208,7 +1246,11 @@ object AudioCache {
 
             override fun open(dataSpec: DataSpec): Long {
                 val scheme = dataSpec.uri.scheme
-                activeDs = if (scheme == "file" || scheme == "content") {
+                activeDs = if (
+                    scheme == "file" ||
+                    scheme == "content" ||
+                    com.music.bitchord.playback.karaoke.RemoteKaraokeClient.isKaraokeStreamUri(dataSpec.uri)
+                ) {
                     upstreamDs
                 } else {
                     settleDirectEntry(dataSpec.uri)
@@ -1353,6 +1395,121 @@ object AudioCache {
 
     fun setUpstream(factory: DataSource.Factory) {
         upstreamFactory = factory
+    }
+
+    /**
+     * Opens a streaming upload source for the remote Karaoke server from the exact
+     * rendition BitChord plays (local file/content URI, cached rendition, or upstream
+     * fallback via read-only [CacheDataSource] so it never contends on SimpleCache's write lock).
+     */
+    fun openUploadSource(
+        context: Context,
+        uri: Uri,
+        mediaId: String,
+    ): com.music.bitchord.playback.karaoke.RemoteKaraokeClient.AudioUploadSource? {
+        val scheme = uri.scheme
+        if (scheme == "file") {
+            val file = uri.path?.let(::File)?.takeIf { it.isFile && it.length() > 0L } ?: return null
+            return com.music.bitchord.playback.karaoke.RemoteKaraokeClient.AudioUploadSource(
+                contentLength = file.length(),
+                writer = { sink ->
+                    file.inputStream().use { input ->
+                        val buf = ByteArray(COPY_BUFFER_BYTES)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            sink.write(buf, 0, n)
+                        }
+                    }
+                },
+            )
+        }
+        if (scheme == "content") {
+            val resolver = context.contentResolver
+            val length = runCatching {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            }.getOrDefault(-1L)
+            return com.music.bitchord.playback.karaoke.RemoteKaraokeClient.AudioUploadSource(
+                contentLength = if (length > 0L) length else -1L,
+                writer = { sink ->
+                    val input = resolver.openInputStream(uri)
+                        ?: throw IOException("Unable to open content URI: $uri")
+                    input.use { stream ->
+                        val buf = ByteArray(COPY_BUFFER_BYTES)
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n < 0) break
+                            sink.write(buf, 0, n)
+                        }
+                    }
+                },
+            )
+        }
+        if (!::cache.isInitialized) return null
+
+        // Prefer a complete cached rendition of this track (exact playing key first).
+        val complete = completeCopyOf(mediaId)
+        if (complete != null) {
+            return com.music.bitchord.playback.karaoke.RemoteKaraokeClient.AudioUploadSource(
+                contentLength = complete.length,
+                writer = { sink ->
+                    val ds = CacheDataSource.Factory()
+                        .setCache(cache)
+                        .setCacheWriteDataSinkFactory(null)
+                        .setUpstreamDataSourceFactory(NoUpstream)
+                        .setCacheKeyFactory { complete.key }
+                        .createDataSource()
+                    val spec = DataSpec.Builder()
+                        .setUri(Uri.parse("bitchord://cache"))
+                        .setKey(complete.key)
+                        .setPosition(0)
+                        .setLength(complete.length)
+                        .build()
+                    try {
+                        ds.open(spec)
+                        val buf = ByteArray(COPY_BUFFER_BYTES)
+                        var written = 0L
+                        while (written < complete.length) {
+                            val n = ds.read(buf, 0, buf.size)
+                            if (n == C.RESULT_END_OF_INPUT) break
+                            sink.write(buf, 0, n)
+                            written += n
+                        }
+                    } finally {
+                        runCatching { ds.close() }
+                    }
+                },
+            )
+        }
+
+        // Fall back to read-only CacheDataSource backed by upstream so a partial or uncached
+        // track streams immediately without taking SimpleCache's exclusive write lock.
+        val upstream = upstreamFactory ?: return null
+        val knownLen = contentLengthOf(uri).takeIf { it > 0L } ?: -1L
+        val targetKey = keyFactory.buildCacheKey(DataSpec(uri))
+        return com.music.bitchord.playback.karaoke.RemoteKaraokeClient.AudioUploadSource(
+            contentLength = knownLen,
+            writer = { sink ->
+                val ds = CacheDataSource.Factory()
+                    .setCache(cache)
+                    .setCacheWriteDataSinkFactory(null)
+                    .setUpstreamDataSourceFactory(upstream)
+                    .setCacheKeyFactory { targetKey }
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .createDataSource()
+                try {
+                    ds.open(DataSpec(uri))
+                    val buf = ByteArray(COPY_BUFFER_BYTES)
+                    while (true) {
+                        val n = ds.read(buf, 0, buf.size)
+                        if (n == C.RESULT_END_OF_INPUT) break
+                        sink.write(buf, 0, n)
+                    }
+                } finally {
+                    runCatching { ds.close() }
+                }
+            },
+        )
     }
 
     /**
@@ -2320,9 +2477,36 @@ object AudioCache {
     ) : MediaDataSource() {
         private var isOpen = false
         private var openPosition = -1L
+        private var cachedSize = -2L
+        private val readBuf = ByteArray(128 * 1024)
+        private var bufStart = -1L
+        private var bufLen = 0
 
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-            if (size == 0) return 0
+            if (size == 0 || position < 0L) return if (size == 0) 0 else -1
+            if (bufStart >= 0L && position >= bufStart && position < bufStart + bufLen) {
+                val rel = (position - bufStart).toInt()
+                val avail = minOf(size, bufLen - rel)
+                System.arraycopy(readBuf, rel, buffer, offset, avail)
+                return avail
+            }
+            if (size >= readBuf.size) {
+                return readDirect(position, buffer, offset, size)
+            }
+            val filled = readDirect(position, readBuf, 0, readBuf.size)
+            if (filled <= 0) {
+                bufStart = -1L
+                bufLen = 0
+                return -1
+            }
+            bufStart = position
+            bufLen = filled
+            val toCopy = minOf(size, filled)
+            System.arraycopy(readBuf, 0, buffer, offset, toCopy)
+            return toCopy
+        }
+
+        private fun readDirect(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
             if (!isOpen || position != openPosition) {
                 closeUpstream()
                 val available = try {
@@ -2349,18 +2533,23 @@ object AudioCache {
         }
 
         override fun getSize(): Long {
+            if (cachedSize != -2L) return cachedSize
             closeUpstream()
-            return try {
+            val size = try {
                 dataSource.open(DataSpec(uri))
             } catch (error: IOException) {
                 -1L
             } finally {
                 closeUpstream()
             }
+            if (size > 0L) cachedSize = size
+            return size
         }
 
         override fun close() {
             closeUpstream()
+            bufStart = -1L
+            bufLen = 0
         }
 
         private fun closeUpstream() {

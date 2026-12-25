@@ -51,8 +51,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -132,10 +132,10 @@ fun TvAccountDialog(
     /** Offer signing in with a phone (QR). Off goes straight to signing in on the TV. */
     allowPhoneSignIn: Boolean = false,
 ) {
-    val googleAccounts by viewModel.googleAccounts.collectAsState()
-    val activeAccountId by viewModel.activeAccountId.collectAsState()
-    val activeProfileId by viewModel.activeProfileId.collectAsState()
-    val signedIn by viewModel.signedIn.collectAsState()
+    val googleAccounts by viewModel.googleAccounts.collectAsStateWithLifecycle()
+    val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
+    val activeProfileId by viewModel.activeProfileId.collectAsStateWithLifecycle()
+    val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
 
     var mode by remember {
         mutableStateOf(
@@ -393,6 +393,7 @@ private fun TvProfileSwitcher(
                     itemsIndexed(
                         items = allProfiles,
                         key = { _, pair -> "${pair.first.accountId}:${pair.second.profileId}" },
+                        contentType = { _, _ -> "profile" },
                     ) { index, (account, profile) ->
                         var itemFocused by remember { mutableStateOf(false) }
 
@@ -488,7 +489,7 @@ private fun TvProfileCard(
             if (!profile.avatar.isNullOrBlank()) {
                 TvArtwork(
                     url = profile.avatar,
-                    px = 512,
+                    px = 256,
                     shape = CircleShape,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -1147,8 +1148,8 @@ private fun TvGoogleSignIn(viewModel: MainViewModel, onBack: () -> Unit, onSigne
 
 @Composable
 fun TvDiscordDialog(onDismiss: () -> Unit) {
-    val enabled by AppSettings.discordRpcEnabled.collectAsState()
-    val savedToken by AppSettings.discordToken.collectAsState()
+    val enabled by AppSettings.discordRpcEnabled.collectAsStateWithLifecycle()
+    val savedToken by AppSettings.discordToken.collectAsStateWithLifecycle()
     var token by remember { mutableStateOf(savedToken) }
 
     TvDialog(
@@ -1179,10 +1180,10 @@ fun TvDiscordDialog(onDismiss: () -> Unit) {
 
 @Composable
 fun TvScrobbleDialog(onDismiss: () -> Unit) {
-    val lastfmEnabled by AppSettings.lastfmEnabled.collectAsState()
-    val lastfmUser by AppSettings.lastfmUsername.collectAsState()
-    val listenBrainzEnabled by AppSettings.listenBrainzEnabled.collectAsState()
-    val listenBrainzToken by AppSettings.listenBrainzToken.collectAsState()
+    val lastfmEnabled by AppSettings.lastfmEnabled.collectAsStateWithLifecycle()
+    val lastfmUser by AppSettings.lastfmUsername.collectAsStateWithLifecycle()
+    val listenBrainzEnabled by AppSettings.listenBrainzEnabled.collectAsStateWithLifecycle()
+    val listenBrainzToken by AppSettings.listenBrainzToken.collectAsStateWithLifecycle()
 
     TvDialog(
         title = "Scrobbling",
@@ -1231,8 +1232,8 @@ fun TvAboutDialog(onDismiss: () -> Unit) {
 @Composable
 fun TvRefreshRateDialog(onDismiss: () -> Unit) {
     val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
-    val capabilities by TvRefreshRateController.capabilities.collectAsState()
-    val current by TvRefreshRateController.preference.collectAsState()
+    val capabilities by TvRefreshRateController.capabilities.collectAsStateWithLifecycle()
+    val current by TvRefreshRateController.preference.collectAsStateWithLifecycle()
 
     TvDialog(
         title = "Refresh Rate",
@@ -1261,7 +1262,7 @@ fun TvRefreshRateDialog(onDismiss: () -> Unit) {
 
 @Composable
 fun TvThemeDialog(onDismiss: () -> Unit) {
-    val currentId by TvSettings.tvTheme.collectAsState()
+    val currentId by TvSettings.tvTheme.collectAsStateWithLifecycle()
     val current = AppThemeOption.fromId(currentId)
 
     TvDialog(title = "Appearance", onDismissRequest = onDismiss) {
@@ -1289,9 +1290,9 @@ fun TvThemeDialog(onDismiss: () -> Unit) {
  */
 @Composable
 fun TvLyricsSourcesDialog(onDismiss: () -> Unit) {
-    val selected by AppSettings.lyricsSources.collectAsState()
-    val savedOrder by AppSettings.lyricsSourceOrder.collectAsState()
-    val wordFirst by AppSettings.prioritizeSyllableSync.collectAsState()
+    val selected by AppSettings.lyricsSources.collectAsStateWithLifecycle()
+    val savedOrder by AppSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
+    val wordFirst by AppSettings.prioritizeSyllableSync.collectAsStateWithLifecycle()
     val order = remember(savedOrder) { LyricsSource.ordered(savedOrder) }
 
     TvDialog(
@@ -1304,7 +1305,11 @@ fun TvLyricsSourcesDialog(onDismiss: () -> Unit) {
             modifier = Modifier.heightIn(max = 304.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            itemsIndexed(order, key = { _, source -> source.name }) { index, source ->
+            itemsIndexed(
+                order,
+                key = { _, source -> source.name },
+                contentType = { _, _ -> "source" },
+            ) { index, source ->
                 val checked = source in selected
                 TvListRow(
                     title = source.label,
@@ -1333,7 +1338,7 @@ fun TvLyricsSourcesDialog(onDismiss: () -> Unit) {
                     },
                 )
             }
-            item(key = "wordFirst") {
+            item(key = "wordFirst", contentType = "toggle") {
                 TvListRow(
                     title = "Prefer Word-Synced",
                     subtitle = "Hold out for word-by-word lyrics before settling for line-by-line.",

@@ -36,9 +36,21 @@ class StemSeparator(
      * Each stem's share of every bin, 0 none of it to 255 all of it, `[stem][channel][bin][frame]`
      * over the segment's real frames.
      */
-    class Stems(val values: ByteArray, val frames: Int) {
-        fun share(stem: Int, channel: Int, bin: Int, frame: Int): Int =
-            values[((stem * CHANNELS + channel) * BINS + bin) * frames + frame].toInt() and 0xFF
+    class Stems(
+        val values: ByteArray,
+        val frames: Int,
+        val vocalsOnly: Boolean = false,
+    ) {
+        fun share(stem: Int, channel: Int, bin: Int, frame: Int): Int {
+            if (vocalsOnly) {
+                return when (stem) {
+                    VOCALS -> values[(channel * BINS + bin) * frames + frame].toInt() and 0xFF
+                    OTHER -> 255 - (values[(channel * BINS + bin) * frames + frame].toInt() and 0xFF)
+                    else -> 0
+                }
+            }
+            return values[((stem * CHANNELS + channel) * BINS + bin) * frames + frame].toInt() and 0xFF
+        }
     }
 
     /** The stems of one segment, how long working them out took and on how many threads (for the device check). */

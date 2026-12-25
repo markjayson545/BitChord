@@ -3,6 +3,8 @@ package com.music.bitchord.ui.tv
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -33,17 +35,20 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -72,6 +77,7 @@ import com.music.bitchord.ui.tv.components.tvClick
 import com.music.bitchord.ui.tv.components.tvLift
 import com.music.bitchord.ui.tv.dialogs.TvAccountDialog
 import com.music.bitchord.ui.tv.dialogs.TvUpdateDialog
+import com.music.bitchord.ui.tv.player.TvNowPlayingPopup
 import com.music.bitchord.ui.tv.player.TvNowPlayingScreen
 import com.music.bitchord.ui.tv.screens.TvDetailScreen
 import com.music.bitchord.ui.tv.screens.TvExploreScreen
@@ -110,12 +116,22 @@ fun TvApp(
     playerState: PlayerState,
     modifier: Modifier = Modifier,
 ) {
-    val setupVersionCompleted by TvSettings.tvSetupVersionCompleted.collectAsState()
+    val perf = LocalTvPerformance.current
+    val setupVersionCompleted by TvSettings.tvSetupVersionCompleted.collectAsStateWithLifecycle()
     var isRunningSetup by remember(setupVersionCompleted) { mutableStateOf(setupVersionCompleted == 0) }
     var isNowPlayingOpen by remember { mutableStateOf(false) }
-    val googleAccounts by viewModel.googleAccounts.collectAsState()
-    val activeAccountId by viewModel.activeAccountId.collectAsState()
-    val activeProfileId by viewModel.activeProfileId.collectAsState()
+    val googleAccounts by viewModel.googleAccounts.collectAsStateWithLifecycle()
+    val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
+    val activeProfileId by viewModel.activeProfileId.collectAsStateWithLifecycle()
+
+    // Hoisted shell state so low-RAM TV devices can unmount TvMainShell while
+    // Now Playing is open without losing tab, detail stack, or scroll state.
+    val stateHolder = rememberSaveableStateHolder()
+    var destination by remember { mutableStateOf(TvDestination.HOME) }
+    val detailStack = remember { mutableStateListOf<TvDetailRoute>() }
+    val returnFocus = remember { mutableListOf<FocusRequester?>() }
+    val chrome = remember { TvChrome() }
+    var focusBeforePlayer by remember { mutableStateOf<FocusRequester?>(null) }
 
     val initialProfileLocked = remember {
         val profId = viewModel.activeProfileId.value
@@ -170,15 +186,15 @@ fun TvApp(
 
     // Offered once per launch, and not over first-time setup. Settings'
     // "Software Update" row reopens it after it is dismissed.
-    val update by viewModel.updateAvailable.collectAsState()
+    val update by viewModel.updateAvailable.collectAsStateWithLifecycle()
     var updateDismissed by remember { mutableStateOf(false) }
 
-    val spatialAudio by TvSettings.spatialAudioEnabled.collectAsState()
+    val spatialAudio by TvSettings.spatialAudioEnabled.collectAsStateWithLifecycle()
     LaunchedEffect(spatialAudio) {
         com.music.bitchord.ui.tv.audio.TvSpatialAudioEngine.setEnabled(spatialAudio)
     }
 
-    val signedIn by viewModel.signedIn.collectAsState()
+    val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
     LaunchedEffect(signedIn) {
         if (!signedIn) {
             TvSettings.wipeAllPins()
@@ -193,7 +209,13 @@ fun TvApp(
     ) {
         AnimatedContent(
             targetState = isRunningSetup,
-            transitionSpec = { fadeIn(tween(220)).togetherWith(fadeOut(tween(160))) },
+            transitionSpec = {
+                if (perf.reduceAnimation) {
+                    EnterTransition.None.togetherWith(ExitTransition.None)
+                } else {
+                    fadeIn(tween(220)).togetherWith(fadeOut(tween(160)))
+                }
+            },
             label = "tvAppView",
             modifier = Modifier.fillMaxSize(),
         ) { setup ->
@@ -204,24 +226,43 @@ fun TvApp(
                 )
             } else {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    // The pages stay alive under the player, so closing it comes
-                    // back to the same tab, scroll position and focused card.
-                    TvMainShell(
-                        viewModel = viewModel,
-                        mediaController = mediaController,
-                        playerState = playerState,
-                        covered = isNowPlayingOpen,
-                        onOpenNowPlaying = { isNowPlayingOpen = true },
-                        onOpenAccount = {
-                            sessionAuthenticated = false
-                            showAccountDialog = true
-                        },
-                        onRunSetupAgain = { isRunningSetup = true },
-                    )
+                    // The pages stay alive under the player on standard TVs so closing
+                    // it comes back immediately. On low-RAM TVs we unmount the shell
+                    // while Now Playing is open; hoisted state restores it on return.
+                    if (!(perf.isLowRam && isNowPlayingOpen)) {
+                        TvMainShell(
+                            viewModel = viewModel,
+                            mediaController = mediaController,
+                            playerState = playerState,
+                            covered = isNowPlayingOpen,
+                            stateHolder = stateHolder,
+                            destination = destination,
+                            onDestinationChange = { destination = it },
+                            detailStack = detailStack,
+                            returnFocus = returnFocus,
+                            chrome = chrome,
+                            focusBeforePlayer = focusBeforePlayer,
+                            onFocusBeforePlayerChange = { focusBeforePlayer = it },
+                            onOpenNowPlaying = { isNowPlayingOpen = true },
+                            onOpenAccount = {
+                                sessionAuthenticated = false
+                                showAccountDialog = true
+                            },
+                            onRunSetupAgain = { isRunningSetup = true },
+                        )
+                    }
                     AnimatedVisibility(
                         visible = isNowPlayingOpen,
-                        enter = scaleIn(initialScale = 0.94f, animationSpec = tween(260)) + fadeIn(tween(220)),
-                        exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.97f, animationSpec = tween(180)),
+                        enter = if (perf.reduceAnimation) {
+                            EnterTransition.None
+                        } else {
+                            scaleIn(initialScale = 0.94f, animationSpec = tween(260)) + fadeIn(tween(220))
+                        },
+                        exit = if (perf.reduceAnimation) {
+                            ExitTransition.None
+                        } else {
+                            fadeOut(tween(180)) + scaleOut(targetScale = 0.97f, animationSpec = tween(180))
+                        },
                     ) {
                         // The player places its own focus (scrubber or stage).
                         Box(modifier = Modifier.fillMaxSize().focusGroup()) {
@@ -263,23 +304,43 @@ fun TvApp(
 @Composable
 private fun Modifier.tvCanvas(artworkUrl: String?): Modifier {
     val palette = TvThemeColors.current
+    val perf = LocalTvPerformance.current
+    val flat = perf.reduceDynamicBlur || perf.isLowRam
+    val shouldTint = palette.tintsCanvas && !flat
     val tintSource = rememberDominantCardColor(
-        artworkUrl = if (palette.tintsCanvas) artworkUrl else null,
+        artworkUrl = if (shouldTint) artworkUrl else null,
         defaultColor = palette.canvasTop,
+        artworkPx = 720,
     )
-    val tint = animateColorAsState(tintSource, tween(900), label = "canvasTint")
+    val tint = if (perf.reduceAnimation) {
+        rememberUpdatedState(tintSource)
+    } else {
+        animateColorAsState(tintSource, tween(900), label = "canvasTint")
+    }
     val top = palette.canvasTop
     val bottom = palette.canvasBottom
-    return drawBehind {
-        drawRect(Brush.verticalGradient(listOf(top, bottom)))
-        if (palette.tintsCanvas) {
-            drawRect(
+    return drawWithCache {
+        if (flat) {
+            onDrawBehind {
+                drawRect(bottom)
+            }
+        } else {
+            val verticalBrush = Brush.verticalGradient(listOf(top, bottom))
+            val radialBrush = if (shouldTint) {
                 Brush.radialGradient(
                     colors = listOf(tint.value.copy(alpha = 0.55f), Color.Transparent),
                     center = Offset(size.width * 0.5f, -size.height * 0.15f),
                     radius = size.width * 0.75f,
-                ),
-            )
+                )
+            } else {
+                null
+            }
+            onDrawBehind {
+                drawRect(verticalBrush)
+                if (radialBrush != null) {
+                    drawRect(radialBrush)
+                }
+            }
         }
     }
 }
@@ -290,27 +351,29 @@ private fun TvMainShell(
     mediaController: MediaController?,
     playerState: PlayerState,
     covered: Boolean,
+    stateHolder: SaveableStateHolder,
+    destination: TvDestination,
+    onDestinationChange: (TvDestination) -> Unit,
+    detailStack: SnapshotStateList<TvDetailRoute>,
+    returnFocus: MutableList<FocusRequester?>,
+    chrome: TvChrome,
+    focusBeforePlayer: FocusRequester?,
+    onFocusBeforePlayerChange: (FocusRequester?) -> Unit,
     onOpenNowPlaying: () -> Unit,
     onOpenAccount: () -> Unit,
     onRunSetupAgain: () -> Unit,
 ) {
-    val chrome = remember { TvChrome() }
+    val perf = LocalTvPerformance.current
     // What had focus when the player opened over this shell; it gets it back on close.
-    var focusBeforePlayer by remember { mutableStateOf<FocusRequester?>(null) }
     val openNowPlaying: () -> Unit = {
-        focusBeforePlayer = chrome.lastFocused
+        onFocusBeforePlayerChange(chrome.lastFocused)
         onOpenNowPlaying()
     }
-    val stateHolder = rememberSaveableStateHolder()
-    var destination by remember { mutableStateOf(TvDestination.HOME) }
-    val detailStack = remember { mutableStateListOf<TvDetailRoute>() }
     val tabFocus = remember { FocusRequester() }
     var barHasFocus by remember { mutableStateOf(false) }
-    // The card each pushed page was opened from, so Back can hand focus back to it.
-    val returnFocus = remember { mutableListOf<FocusRequester?>() }
 
-    val signedIn by viewModel.signedIn.collectAsState()
-    val activeProfileId by viewModel.activeProfileId.collectAsState()
+    val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
+    val activeProfileId by viewModel.activeProfileId.collectAsStateWithLifecycle()
     LaunchedEffect(signedIn, activeProfileId) {
         if (!signedIn) {
             if (detailStack.isNotEmpty()) {
@@ -319,7 +382,7 @@ private fun TvMainShell(
                 viewModel.clearDetail()
             }
             chrome.contentScrolled = false
-            destination = TvDestination.HOME
+            onDestinationChange(TvDestination.HOME)
         } else if (detailStack.isNotEmpty()) {
             detailStack.clear()
             returnFocus.clear()
@@ -335,7 +398,7 @@ private fun TvMainShell(
         }
         if (next != destination) {
             chrome.contentScrolled = false
-            destination = next
+            onDestinationChange(next)
         }
     }
     val openDetail: TvOpenDetail = { browseId, title, subtitle, thumb, type ->
@@ -384,6 +447,11 @@ private fun TvMainShell(
 
     LaunchedEffect(Unit) {
         delay(60)
+        val back = focusBeforePlayer
+        if (back != null) {
+            onFocusBeforePlayerChange(null)
+            if (runCatching { back.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+        }
         runCatching { tabFocus.requestFocus() }
     }
     // The tab bar only ever sits over a page at its top: taking focus sends the
@@ -399,7 +467,7 @@ private fun TvMainShell(
             wasCovered = false
             delay(40)
             val back = focusBeforePlayer
-            focusBeforePlayer = null
+            onFocusBeforePlayerChange(null)
             if (back == null || !runCatching { back.requestFocus() }.getOrDefault(false)) {
                 runCatching { tabFocus.requestFocus() }
             }
@@ -407,8 +475,13 @@ private fun TvMainShell(
     }
 
     // The bar floats over pushed pages too, stepping aside as they scroll.
+    val nowPlayingPopupEnabled by TvSettings.tvNowPlayingPopupEnabled.collectAsStateWithLifecycle()
     val barVisible = !chrome.contentScrolled || barHasFocus
-    val barProgress by animateFloatAsState(if (barVisible) 1f else 0f, tween(260), label = "barProgress")
+    val barProgress by if (perf.reduceAnimation) {
+        rememberUpdatedState(if (barVisible) 1f else 0f)
+    } else {
+        animateFloatAsState(if (barVisible) 1f else 0f, tween(260), label = "barProgress")
+    }
 
     CompositionLocalProvider(LocalTvChrome provides chrome) {
         Box(
@@ -420,54 +493,56 @@ private fun TvMainShell(
         ) {
             // The tab's page stays composed under a pushed page — not drawn, and
             // fenced off from focus — so Back lands on the card that pushed it.
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = if (activeDetail == null) 1f else 0f }
-                    .focusProperties { onEnter = { if (detailStack.isNotEmpty()) cancelFocusChange() } }
-                    .focusGroup(),
-            ) {
+            CompositionLocalProvider(LocalTvScreenVisible provides (!covered && activeDetail == null)) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        // Down from the tab bar enters the page at its top, never at
-                        // a row remembered from further down.
-                        .focusRequester(contentFocus)
+                        .graphicsLayer { alpha = if (activeDetail == null) 1f else 0f }
+                        .focusProperties { onEnter = { if (detailStack.isNotEmpty()) cancelFocusChange() } }
                         .focusGroup(),
                 ) {
-                    stateHolder.SaveableStateProvider(destination.name) {
-                        when (destination) {
-                            TvDestination.HOME -> TvHomeScreen(
-                                viewModel = viewModel,
-                                mediaController = mediaController,
-                                onNavigateToDetail = openDetail,
-                                onNavigateToNowPlaying = openNowPlaying,
-                            )
-                            TvDestination.EXPLORE -> TvExploreScreen(
-                                viewModel = viewModel,
-                                mediaController = mediaController,
-                                onNavigateToDetail = openDetail,
-                                onNavigateToNowPlaying = openNowPlaying,
-                            )
-                            TvDestination.LIBRARY -> TvLibraryScreen(
-                                viewModel = viewModel,
-                                mediaController = mediaController,
-                                playerState = playerState,
-                                onNavigateToDetail = openDetail,
-                                onNavigateToNowPlaying = openNowPlaying,
-                                onOpenAccount = onOpenAccount,
-                            )
-                            TvDestination.SEARCH -> TvSearchScreen(
-                                viewModel = viewModel,
-                                mediaController = mediaController,
-                                onNavigateToDetail = openDetail,
-                                onNavigateToNowPlaying = openNowPlaying,
-                            )
-                            TvDestination.SETTINGS -> TvSettingsScreen(
-                                viewModel = viewModel,
-                                onOpenAccount = onOpenAccount,
-                                onRunSetupAgain = onRunSetupAgain,
-                            )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            // Down from the tab bar enters the page at its top, never at
+                            // a row remembered from further down.
+                            .focusRequester(contentFocus)
+                            .focusGroup(),
+                    ) {
+                        stateHolder.SaveableStateProvider(destination.name) {
+                            when (destination) {
+                                TvDestination.HOME -> TvHomeScreen(
+                                    viewModel = viewModel,
+                                    mediaController = mediaController,
+                                    onNavigateToDetail = openDetail,
+                                    onNavigateToNowPlaying = openNowPlaying,
+                                )
+                                TvDestination.EXPLORE -> TvExploreScreen(
+                                    viewModel = viewModel,
+                                    mediaController = mediaController,
+                                    onNavigateToDetail = openDetail,
+                                    onNavigateToNowPlaying = openNowPlaying,
+                                )
+                                TvDestination.LIBRARY -> TvLibraryScreen(
+                                    viewModel = viewModel,
+                                    mediaController = mediaController,
+                                    playerState = playerState,
+                                    onNavigateToDetail = openDetail,
+                                    onNavigateToNowPlaying = openNowPlaying,
+                                    onOpenAccount = onOpenAccount,
+                                )
+                                TvDestination.SEARCH -> TvSearchScreen(
+                                    viewModel = viewModel,
+                                    mediaController = mediaController,
+                                    onNavigateToDetail = openDetail,
+                                    onNavigateToNowPlaying = openNowPlaying,
+                                )
+                                TvDestination.SETTINGS -> TvSettingsScreen(
+                                    viewModel = viewModel,
+                                    onOpenAccount = onOpenAccount,
+                                    onRunSetupAgain = onRunSetupAgain,
+                                )
+                            }
                         }
                     }
                 }
@@ -475,25 +550,27 @@ private fun TvMainShell(
 
             if (activeDetail != null) {
                 androidx.compose.runtime.key(activeDetail) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .focusRequester(detailFocus)
-                            .focusGroup(),
-                    ) {
-                    TvDetailScreen(
-                        browseId = activeDetail.browseId,
-                        initialTitle = activeDetail.title,
-                        initialSubtitle = activeDetail.subtitle,
-                        initialThumbnailUrl = activeDetail.thumbnailUrl,
-                        type = activeDetail.type,
-                        viewModel = viewModel,
-                        mediaController = mediaController,
-                        playerState = playerState,
-                        onNavigateToDetail = openDetail,
-                        onNavigateToNowPlaying = openNowPlaying,
-                        onBack = popDetail,
-                    )
+                    CompositionLocalProvider(LocalTvScreenVisible provides !covered) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .focusRequester(detailFocus)
+                                .focusGroup(),
+                        ) {
+                            TvDetailScreen(
+                                browseId = activeDetail.browseId,
+                                initialTitle = activeDetail.title,
+                                initialSubtitle = activeDetail.subtitle,
+                                initialThumbnailUrl = activeDetail.thumbnailUrl,
+                                type = activeDetail.type,
+                                viewModel = viewModel,
+                                mediaController = mediaController,
+                                playerState = playerState,
+                                onNavigateToDetail = openDetail,
+                                onNavigateToNowPlaying = openNowPlaying,
+                                onBack = popDetail,
+                            )
+                        }
                     }
                 }
             }
@@ -516,6 +593,22 @@ private fun TvMainShell(
                     }
                     .onFocusChanged { barHasFocus = it.hasFocus },
             )
+
+            AnimatedVisibility(
+                visible = !covered && nowPlayingPopupEnabled && playerState.song != null,
+                enter = if (perf.reduceAnimation) EnterTransition.None else fadeIn(tween(200)) + scaleIn(initialScale = 0.94f, animationSpec = tween(220)),
+                exit = if (perf.reduceAnimation) ExitTransition.None else fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 34.dp, bottom = 22.dp)
+                    .zIndex(9f),
+            ) {
+                TvNowPlayingPopup(
+                    viewModel = viewModel,
+                    playerState = playerState,
+                    onOpenNowPlaying = openNowPlaying,
+                )
+            }
         }
     }
 }
@@ -536,11 +629,11 @@ private fun TvTopBar(
     onOpenAccount: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val googleAccounts by viewModel.googleAccounts.collectAsState()
-    val activeAccountId by viewModel.activeAccountId.collectAsState()
-    val activeProfileId by viewModel.activeProfileId.collectAsState()
-    val account by viewModel.account.collectAsState()
-    val signedIn by viewModel.signedIn.collectAsState()
+    val googleAccounts by viewModel.googleAccounts.collectAsStateWithLifecycle()
+    val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
+    val activeProfileId by viewModel.activeProfileId.collectAsStateWithLifecycle()
+    val account by viewModel.account.collectAsStateWithLifecycle()
+    val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
 
     val avatarUrl = remember(googleAccounts, activeAccountId, activeProfileId, account) {
         googleAccounts.firstOrNull { it.accountId == activeAccountId }

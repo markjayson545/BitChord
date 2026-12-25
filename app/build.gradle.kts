@@ -76,6 +76,7 @@ android {
     namespace = "com.music.bitchord"
     // InnerTubeX's AAR requires compiling against 37; targetSdk (runtime behaviour) stays 36.
     compileSdk = 37
+    compileSdkMinor = 0
 
     // Automix's models stay in src/main/assets (the desktop build and the
     // release that hosts them read them from there) but are not packaged: the
@@ -237,6 +238,9 @@ android {
                 "org/bouncycastle/x509/CertPathReviewerMessages*.properties",
                 "org/bouncycastle/pkix/CertPathReviewerMessages*.properties",
             )
+        }
+        jniLibs {
+            excludes += setOf("lib/x86/**")
         }
     }
     buildFeatures {

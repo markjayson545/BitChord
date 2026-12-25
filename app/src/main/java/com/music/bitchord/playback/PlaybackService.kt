@@ -81,6 +81,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.guava.future
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.audio.DualStemMixProcessor
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.playback.cast.CastPlayback
 import com.music.bitchord.playback.cast.CastSink
@@ -184,12 +185,14 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import com.music.bitchord.playback.karaoke.KaraokeMasks
+import com.music.bitchord.playback.karaoke.RemoteKaraokeClient
 import com.music.bitchord.playback.karaoke.TrackMasks
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -826,9 +829,18 @@ class PlaybackService : MediaLibraryService() {
     private val loudnessB = LoudnessProcessor().apply { gainFor = ::loudnessGainFor }
     private val karaokeA = KaraokeProcessor()
     private val karaokeB = KaraokeProcessor()
+    private val dualStemMixA = DualStemMixProcessor()
+    private val dualStemMixB = DualStemMixProcessor()
     private val karaokeMasks by lazy { KaraokeMasks(this) }
     private var karaokeTrack: TrackMasks? = null
     private var karaokeSilentTicks = 0
+    private var remoteKaraokeJob: Job? = null
+    private var remoteKaraokeTargetId: String? = null
+    private var remoteKaraokePreprocessJob: Job? = null
+    private var remoteKaraokePreprocessId: String? = null
+    private var remoteKaraokeSwapInFlight: Boolean = false
+    private var karaokeVocalGlideJob: Job? = null
+    private val remoteKaraokeOriginals = ConcurrentHashMap<String, MediaItem>()
     private var loudnessRetryJob: Job? = null
 
     /** The platform audio session currently advertised to system audio tools. */
@@ -860,46 +872,678 @@ class PlaybackService : MediaLibraryService() {
     private fun activeKaraoke(): KaraokeProcessor =
         if (activeFilter === transitionFilterA) karaokeA else karaokeB
 
+    /** Remote 4-channel dual-stem mixdown stage on the session player. */
+    private fun activeDualStemMix(): DualStemMixProcessor =
+        if (activeFilter === transitionFilterA) dualStemMixA else dualStemMixB
+
+    /** Remote 4-channel dual-stem mixdown stage on the standby player. */
+    private fun spareDualStemMix(): DualStemMixProcessor =
+        if (activeFilter === transitionFilterA) dualStemMixB else dualStemMixA
+
+    private fun isRemoteKaraokeUri(uri: Uri?): Boolean =
+        RemoteKaraokeClient.isKaraokeStreamUri(uri)
+
     /**
      * Points Karaoke at the session player's track. Only the session player's deck cuts:
      * under Karaoke nothing is mixed, so the spare never plays.
      *
-     * The cut stays in the chain for as long as Karaoke is on, and a track the lyrics view
-     * hasn't found word-timed lyrics for plays at level 1, which is the original exactly.
-     * Gliding the level rather than taking the stage out means lyrics found a second late
-     * don't move the audio.
+     * When [RemoteKaraokeClient.isConfigured] is true (TV offloaded Docker server mode),
+     * local ONNX/FFT Karaoke stays completely off and the 4-channel dual-stem stream is
+     * fetched/separated on the server and mixed down by [DualStemMixProcessor].
      */
     private fun syncKaraoke() {
         val exoPlayer = player ?: return
         val on = AppSettings.karaokeEnabled.value
         val active = activeKaraoke()
         val spare = if (active === karaokeA) karaokeB else karaokeA
+        val activeDual = activeDualStemMix()
+        val spareDual = spareDualStemMix()
+
+        if (RemoteKaraokeClient.isConfigured) {
+            // Keep local ONNX / FFT completely disabled in remote dual-stem mode.
+            active.enabled = false
+            active.setSources(null, null)
+            spare.enabled = false
+            spare.setSources(null, null)
+            if (!remoteKaraokeSwapInFlight || !on) {
+                spareDual.active = false
+            }
+            karaokeTrack = null
+            karaokeSilentTicks = 0
+            karaokeMasks.stop()
+
+            val currentItem = exoPlayer.currentMediaItem
+            val currentUri = currentItem?.localConfiguration?.uri
+            val videoId = currentItem?.mediaId
+            val vocalLevel = AppSettings.karaokeMix.value.vocals.coerceIn(0f, 1f)
+
+            if (!on) {
+                karaokeVocalGlideJob?.cancel()
+                karaokeVocalGlideJob = null
+                remoteKaraokeJob?.cancel()
+                remoteKaraokeJob = null
+                remoteKaraokeTargetId = null
+                remoteKaraokePreprocessJob?.cancel()
+                remoteKaraokePreprocessJob = null
+                remoteKaraokePreprocessId = null
+                RemoteKaraokeClient.clearTransientState()
+                if (isRemoteKaraokeUri(currentUri)) {
+                    // Seamless fast path: keep 4-ch stream playing and glide vocals back to 1.0.
+                    activeDual.active = true
+                    if (exoPlayer.isPlaying && activeDual.vocalGain < 0.999f) {
+                        val startGain = activeDual.vocalGain
+                        karaokeVocalGlideJob = scope.launch(Dispatchers.Main) {
+                            glideDualStemVocalGain(startGain, 1.0f, 250L) {
+                                !AppSettings.karaokeEnabled.value && isRemoteKaraokeUri(player?.currentMediaItem?.localConfiguration?.uri)
+                            }
+                        }
+                    } else {
+                        activeDual.vocalGain = 1.0f
+                    }
+                } else {
+                    activeDual.active = false
+                }
+                restoreInactiveRemoteKaraokeItems(exoPlayer)
+                AppSettings.karaokeStatus.value = KaraokeStatus.Off
+                return
+            }
+
+            // Karaoke is ON in remote dual-stem mode.
+            if (currentItem == null || videoId.isNullOrBlank()) {
+                AppSettings.karaokeStatus.value = KaraokeStatus.Preparing
+                return
+            }
+
+            // Already playing the 4-channel karaoke stream for this track: update gain only
+            // (do not interrupt an active entry glide right after dual-player adoption).
+            if (isRemoteKaraokeUri(currentUri) && RemoteKaraokeClient.videoIdFromKaraokeUri(currentUri) == videoId) {
+                activeDual.active = true
+                if (karaokeVocalGlideJob?.isActive != true) {
+                    activeDual.vocalGain = vocalLevel
+                }
+                AppSettings.karaokeStatus.value = KaraokeStatus.Singing
+                scheduleNextTrackKaraokePreprocess()
+                return
+            }
+
+            // Already preparing or crossfading this exact track: do not restart on slider changes.
+            if (remoteKaraokeTargetId == videoId && remoteKaraokeJob?.isActive == true) {
+                return
+            }
+
+            remoteKaraokeJob?.cancel()
+            karaokeVocalGlideJob?.cancel()
+            karaokeVocalGlideJob = null
+            activeDual.vocalGain = vocalLevel
+            remoteKaraokeTargetId = videoId
+            val originalUri = currentUri ?: run {
+                AppSettings.karaokeStatus.value = KaraokeStatus.Failed
+                return
+            }
+            val rawPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val durMs = exoPlayer.duration
+            val segLenMs = REMOTE_KARAOKE_HLS_SEG_MS
+            val targetStartMs = if (exoPlayer.isPlaying) {
+                val offsetInSeg = rawPosMs % segLenMs
+                if (offsetInSeg >= 2_500L) {
+                    val nextSeg = ((rawPosMs / segLenMs) + 1L) * segLenMs
+                    if (durMs > 0L && nextSeg >= durMs - 1_000L) rawPosMs else nextSeg
+                } else {
+                    rawPosMs
+                }
+            } else {
+                rawPosMs
+            }
+            val currentTitle = exoPlayer.currentMediaItem?.mediaMetadata?.title?.toString()
+            val currentArtist = exoPlayer.currentMediaItem?.mediaMetadata?.artist?.toString()
+            AppSettings.karaokeStatus.value = KaraokeStatus.Preparing
+            remoteKaraokeJob = scope.launch(Dispatchers.IO) {
+                val result = RemoteKaraokeClient.prepareTrack(
+                    videoId = videoId,
+                    openAudioStream = {
+                        AudioCache.openUploadSource(this@PlaybackService, originalUri, videoId)
+                    },
+                    startPositionMs = targetStartMs,
+                    trackTitle = currentTitle,
+                    trackArtist = currentArtist,
+                )
+                withContext(Dispatchers.Main) {
+                    if (remoteKaraokeTargetId != videoId || !AppSettings.karaokeEnabled.value) {
+                        return@withContext
+                    }
+                    val livePlayer = player ?: return@withContext
+                    val idx = livePlayer.currentMediaItemIndex
+                    val liveItem = livePlayer.currentMediaItem
+                    if (idx == C.INDEX_UNSET || liveItem?.mediaId != videoId) {
+                        return@withContext
+                    }
+                    when (result) {
+                        is RemoteKaraokeClient.PrepareResult.Ready -> {
+                            smoothSwapToRemoteKaraoke(
+                                videoId = videoId,
+                                livePlayer = livePlayer,
+                                idx = idx,
+                                liveItem = liveItem,
+                                result = result,
+                                targetStartMs = targetStartMs,
+                            )
+                        }
+                        is RemoteKaraokeClient.PrepareResult.Failed -> {
+                            Log.w("BitChord", "Remote karaoke failed for $videoId: ${result.reason}")
+                            AppSettings.karaokeStatus.value = KaraokeStatus.Failed
+                            Toast.makeText(
+                                this@PlaybackService,
+                                "Karaoke server unavailable",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Remote-only mode (TV): never fall back to local on-device ONNX/FFT Karaoke.
+        if (RemoteKaraokeClient.remoteOnly) {
+            karaokeVocalGlideJob?.cancel()
+            karaokeVocalGlideJob = null
+            remoteKaraokeJob?.cancel()
+            remoteKaraokeJob = null
+            remoteKaraokeTargetId = null
+            remoteKaraokePreprocessJob?.cancel()
+            remoteKaraokePreprocessJob = null
+            remoteKaraokePreprocessId = null
+            active.enabled = false
+            active.setSources(null, null)
+            spare.enabled = false
+            spare.setSources(null, null)
+            activeDual.active = false
+            spareDual.active = false
+            karaokeTrack = null
+            karaokeSilentTicks = 0
+            karaokeMasks.stop()
+            if (on) AppSettings.karaokeEnabled.value = false
+            AppSettings.karaokeStatus.value = KaraokeStatus.Off
+            return
+        }
+
+        // Local on-device Karaoke path (phones).
+        karaokeVocalGlideJob?.cancel()
+        karaokeVocalGlideJob = null
+        remoteKaraokeJob?.cancel()
+        remoteKaraokeJob = null
+        remoteKaraokeTargetId = null
+        remoteKaraokePreprocessJob?.cancel()
+        remoteKaraokePreprocessJob = null
+        remoteKaraokePreprocessId = null
+        activeDual.active = false
+        spareDual.active = false
         spare.enabled = false
         spare.setSources(null, null)
         active.enabled = on
         if (!on) {
             active.setSources(null, null)
             karaokeTrack = null
-            karaokeSongId = null
+            karaokeSilentTicks = 0
             karaokeMasks.stop()
             return
         }
         val item = exoPlayer.currentMediaItem
-        if (karaokeSongId == null) karaokeSongId = item?.mediaId
         active.levels = AppSettings.karaokeMix.value.stemLevels()
-        // Nothing for the next track: Karaoke goes off when it starts (see karaokeSongId),
-        // and its stems are the expensive part of the whole feature.
-        val (current, upcoming) = karaokeMasks.follow(item?.karaokeItem(exoPlayer.duration), null)
+        val (current, upcoming) = karaokeMasks.follow(
+            item?.karaokeItem(exoPlayer.duration),
+            null,
+            initialPositionSeconds = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0,
+        )
+        if (karaokeTrack !== current) karaokeSilentTicks = 0
         karaokeTrack = current
+        karaokeMasks.onPlaybackPaused(!exoPlayer.isPlaying)
         active.setSources(current, upcoming)
     }
 
+    /** Smoothly interpolates [DualStemMixProcessor.vocalGain] with cosine ease-in-out. */
+    private suspend fun glideDualStemVocalGain(
+        fromGain: Float,
+        toGain: Float,
+        durationMs: Long,
+        shouldContinue: () -> Boolean,
+    ) {
+        val start = fromGain.coerceIn(0f, 1f)
+        val end = toGain.coerceIn(0f, 1f)
+        if (kotlin.math.abs(end - start) < 0.001f || durationMs <= 0L) {
+            if (shouldContinue()) activeDualStemMix().vocalGain = end
+            return
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        while (currentCoroutineContext().isActive && shouldContinue()) {
+            val elapsed = SystemClock.elapsedRealtime() - t0
+            val p = (elapsed.toFloat() / durationMs).coerceIn(0f, 1f)
+            val eased = (0.5 - 0.5 * cos(p * PI)).toFloat()
+            activeDualStemMix().vocalGain = (start + (end - start) * eased).coerceIn(0f, 1f)
+            if (p >= 1f) break
+            delay(16)
+        }
+    }
+
     /**
-     * The song Karaoke was switched on for. Karaoke is a choice made for one song: when a
-     * different one starts, [onTrackBecameCurrent] switches it off rather than carry the
-     * cut on into whatever plays next. The same song again (repeat one) keeps it.
+     * Switches to the remote 4-channel Karaoke stream using a phase-locked equal-power
+     * crossfade across the active and standby ExoPlayers at full-vocal parity (gain = 1.0),
+     * then glides vocals smoothly down to the user's target level.
      */
-    private var karaokeSongId: String? = null
+    private suspend fun smoothSwapToRemoteKaraoke(
+        videoId: String,
+        livePlayer: ExoPlayer,
+        idx: Int,
+        liveItem: MediaItem,
+        result: RemoteKaraokeClient.PrepareResult.Ready,
+        targetStartMs: Long,
+    ) {
+        if (!isRemoteKaraokeUri(liveItem.localConfiguration?.uri)) {
+            remoteKaraokeOriginals[videoId] = liveItem
+        }
+        val karaokeItem = if (result.isHls) {
+            liveItem.buildUpon()
+                .setUri(Uri.parse(result.streamUrl))
+                .setMimeType(MimeTypes.APPLICATION_M3U8)
+                .build()
+        } else {
+            val karaokeUri = Uri.Builder()
+                .scheme("bitchord")
+                .authority("karaoke")
+                .appendQueryParameter("v", videoId)
+                .apply {
+                    liveItem.mediaMetadata.title?.toString()?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("t", it) }
+                    liveItem.mediaMetadata.artist?.toString()?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("a", it) }
+                }
+                .build()
+            liveItem.buildUpon()
+                .setUri(karaokeUri)
+                .setMimeType(null)
+                .build()
+        }
+
+        val standbyPlayer = spare
+        val canCrossfade = standbyPlayer != null &&
+            livePlayer.playWhenReady &&
+            livePlayer.isPlaying &&
+            crossfade?.isTransitioning() != true &&
+            versionSwapJob?.isActive != true &&
+            !speakers.active
+
+        fun applyDirectFallback() {
+            val fallbackPlayer = player ?: return
+            val fallbackIdx = fallbackPlayer.currentMediaItemIndex
+            val fallbackItem = fallbackPlayer.currentMediaItem
+            if (fallbackIdx == C.INDEX_UNSET || fallbackItem?.mediaId != videoId || !AppSettings.karaokeEnabled.value) {
+                return
+            }
+            val resumePos = fallbackPlayer.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = fallbackPlayer.playWhenReady
+            val targetDual = activeDualStemMix()
+            targetDual.active = true
+            targetDual.vocalGain = AppSettings.karaokeMix.value.vocals.coerceIn(0f, 1f)
+            Log.i(
+                "BitChord",
+                "Switching directly to remote 4-ch karaoke stream for $videoId at ${resumePos}ms (cache=${result.fromCache}, hls=${result.isHls})",
+            )
+            swappingMediaId = videoId
+            fallbackPlayer.replaceMediaItem(fallbackIdx, karaokeItem)
+            fallbackPlayer.seekTo(fallbackIdx, resumePos)
+            fallbackPlayer.prepare()
+            if (wasPlaying) fallbackPlayer.play()
+            AppSettings.karaokeStatus.value = KaraokeStatus.Singing
+            scheduleNextTrackKaraokePreprocess()
+        }
+
+        if (!canCrossfade || standbyPlayer == null) {
+            applyDirectFallback()
+            return
+        }
+
+        // If HLS separation finished before the playhead reached the target segment boundary,
+        // wait briefly so ExoPlayer starts directly on the already-separated segment.
+        if (result.isHls) {
+            val targetSegFloorMs = (targetStartMs / REMOTE_KARAOKE_HLS_SEG_MS) * REMOTE_KARAOKE_HLS_SEG_MS
+            val waitDeadline = SystemClock.elapsedRealtime() + 3_000L
+            while (
+                currentCoroutineContext().isActive &&
+                AppSettings.karaokeEnabled.value &&
+                player === livePlayer &&
+                livePlayer.currentMediaItemIndex == idx &&
+                livePlayer.currentMediaItem?.mediaId == videoId &&
+                livePlayer.isPlaying &&
+                livePlayer.currentPosition < targetSegFloorMs &&
+                SystemClock.elapsedRealtime() < waitDeadline
+            ) {
+                delay(25)
+            }
+            if (!currentCoroutineContext().isActive ||
+                !AppSettings.karaokeEnabled.value ||
+                player !== livePlayer ||
+                livePlayer.currentMediaItemIndex != idx ||
+                livePlayer.currentMediaItem?.mediaId != videoId
+            ) {
+                return
+            }
+        }
+
+        val targetDual = spareDualStemMix()
+        val baseSpeed = AppSettings.playbackSpeed.value
+        var committed = false
+        remoteKaraokeSwapInFlight = true
+        try {
+            // Arm standby processor at full vocal parity so the crossfade itself is invisible.
+            targetDual.active = true
+            targetDual.vocalGain = 1.0f
+
+            val newItems = (0 until livePlayer.mediaItemCount).map { i ->
+                if (i == idx) karaokeItem else livePlayer.getMediaItemAt(i)
+            }
+            standbyPlayer.stop()
+            standbyPlayer.clearMediaItems()
+            standbyPlayer.skipSilenceEnabled = livePlayer.skipSilenceEnabled
+            standbyPlayer.repeatMode = livePlayer.repeatMode
+            standbyPlayer.shuffleModeEnabled = false
+            standbyPlayer.setPlaybackSpeed(baseSpeed)
+            standbyPlayer.volume = 0f
+            standbyPlayer.setMediaItems(newItems, idx, livePlayer.currentPosition.coerceAtLeast(0L))
+            spareLoudness().track(videoId, nextMediaIdOf(standbyPlayer))
+            standbyPlayer.playWhenReady = false
+            standbyPlayer.prepare()
+
+            val readyTimeoutMs = if (result.isHls) 15_000L else 7_000L
+            val readyDeadline = SystemClock.elapsedRealtime() + readyTimeoutMs
+            var isReady = false
+            while (currentCoroutineContext().isActive && SystemClock.elapsedRealtime() < readyDeadline) {
+                if (player !== livePlayer ||
+                    livePlayer.currentMediaItemIndex != idx ||
+                    livePlayer.currentMediaItem?.mediaId != videoId ||
+                    !AppSettings.karaokeEnabled.value
+                ) {
+                    return
+                }
+                if (standbyPlayer.playbackState == Player.STATE_READY) {
+                    val livePos = livePlayer.currentPosition
+                    val dur = livePlayer.duration
+                    val enoughBuffer = !result.isHls ||
+                        standbyPlayer.bufferedPosition >= livePos + 3_500L ||
+                        (dur > 0L && standbyPlayer.bufferedPosition >= dur - 500L)
+                    if (enoughBuffer) {
+                        isReady = true
+                        break
+                    }
+                }
+                if (standbyPlayer.playbackState == Player.STATE_IDLE && standbyPlayer.playerError != null) {
+                    break
+                }
+                delay(20)
+            }
+
+            if (!isReady) {
+                Log.w("BitChord", "Remote karaoke standby player failed to prepare for $videoId, falling back")
+                // Reset standby before falling back to direct swap on livePlayer.
+                standbyPlayer.stop()
+                standbyPlayer.clearMediaItems()
+                standbyPlayer.volume = 1f
+                standbyPlayer.setPlaybackSpeed(baseSpeed)
+                livePlayer.volume = 1f
+                targetDual.active = false
+                applyDirectFallback()
+                committed = true // prevent finally from resetting active dual or swappingMediaId
+                return
+            }
+
+            // Silent start + sub-10ms phase lock while standby volume is 0f.
+            standbyPlayer.seekTo(idx, livePlayer.currentPosition.coerceAtLeast(0L))
+            standbyPlayer.play()
+            val runningDeadline = SystemClock.elapsedRealtime() + 800L
+            while (currentCoroutineContext().isActive && !standbyPlayer.isPlaying && SystemClock.elapsedRealtime() < runningDeadline) {
+                if (player !== livePlayer ||
+                    livePlayer.currentMediaItemIndex != idx ||
+                    livePlayer.currentMediaItem?.mediaId != videoId ||
+                    !AppSettings.karaokeEnabled.value
+                ) {
+                    return
+                }
+                delay(10)
+            }
+
+            if (standbyPlayer.isPlaying) {
+                standbyPlayer.seekTo(idx, livePlayer.currentPosition.coerceAtLeast(0L))
+                val resyncDeadline = SystemClock.elapsedRealtime() + 400L
+                while (currentCoroutineContext().isActive && standbyPlayer.playbackState != Player.STATE_READY && SystemClock.elapsedRealtime() < resyncDeadline) {
+                    delay(10)
+                }
+
+                val initialErr = livePlayer.currentPosition - standbyPlayer.currentPosition
+                if (kotlin.math.abs(initialErr) > 250L) {
+                    standbyPlayer.seekTo(idx, (livePlayer.currentPosition + 40L).coerceAtLeast(0L))
+                    val retryDeadline = SystemClock.elapsedRealtime() + 400L
+                    while (currentCoroutineContext().isActive && standbyPlayer.playbackState != Player.STATE_READY && SystemClock.elapsedRealtime() < retryDeadline) {
+                        delay(10)
+                    }
+                }
+
+                // Micro-nudge standby playback speed while silent until phase error <= 10 ms.
+                val lockDeadline = SystemClock.elapsedRealtime() + 900L
+                while (currentCoroutineContext().isActive && SystemClock.elapsedRealtime() < lockDeadline) {
+                    if (player !== livePlayer ||
+                        livePlayer.currentMediaItemIndex != idx ||
+                        livePlayer.currentMediaItem?.mediaId != videoId ||
+                        !AppSettings.karaokeEnabled.value
+                    ) {
+                        return
+                    }
+                    val errMs = livePlayer.currentPosition - standbyPlayer.currentPosition
+                    if (kotlin.math.abs(errMs) <= 10L) break
+                    val factor = when {
+                        errMs > 35L -> 1.08f
+                        errMs > 0L -> 1.04f
+                        errMs < -35L -> 0.92f
+                        else -> 0.96f
+                    }
+                    standbyPlayer.setPlaybackSpeed((baseSpeed * factor).coerceIn(0.5f, 2.0f))
+                    delay(16)
+                }
+                standbyPlayer.setPlaybackSpeed(baseSpeed)
+                delay(16)
+            }
+
+            if (player !== livePlayer ||
+                livePlayer.currentMediaItemIndex != idx ||
+                livePlayer.currentMediaItem?.mediaId != videoId ||
+                !AppSettings.karaokeEnabled.value
+            ) {
+                return
+            }
+
+            // Equal-power crossfade over 250 ms while both players output full-vocal parity.
+            val fadeMs = 250L
+            val fadeStart = SystemClock.elapsedRealtime()
+            while (currentCoroutineContext().isActive) {
+                val elapsed = SystemClock.elapsedRealtime() - fadeStart
+                val progress = (elapsed.toFloat() / fadeMs).coerceIn(0f, 1f)
+
+                if (player !== livePlayer ||
+                    livePlayer.currentMediaItemIndex != idx ||
+                    livePlayer.currentMediaItem?.mediaId != videoId ||
+                    !AppSettings.karaokeEnabled.value
+                ) {
+                    return
+                }
+                if (standbyPlayer.playWhenReady != livePlayer.playWhenReady) {
+                    standbyPlayer.playWhenReady = livePlayer.playWhenReady
+                }
+
+                val inGain = sin(progress * (PI / 2.0)).toFloat()
+                val outGain = cos(progress * (PI / 2.0)).toFloat()
+                standbyPlayer.volume = inGain
+                livePlayer.volume = outGain
+                val swapTrim = 1f / sqrt((inGain + outGain).coerceAtLeast(1f))
+                loudnessA.setBlendTrim(swapTrim)
+                loudnessB.setBlendTrim(swapTrim)
+
+                if (progress >= 1f) break
+                delay(16)
+            }
+
+            // Pre-arm glide job before adoption so onTrackBecameCurrent -> syncKaraoke() keeps gain at 1.0.
+            karaokeVocalGlideJob?.cancel()
+            val targetVocalGain = AppSettings.karaokeMix.value.vocals.coerceIn(0f, 1f)
+            swappingMediaId = videoId
+            committed = true
+            karaokeVocalGlideJob = scope.launch(Dispatchers.Main) {
+                delay(16)
+                glideDualStemVocalGain(1.0f, targetVocalGain, 350L) {
+                    AppSettings.karaokeEnabled.value &&
+                        isRemoteKaraokeUri(player?.currentMediaItem?.localConfiguration?.uri) &&
+                        player?.currentMediaItem?.mediaId == videoId
+                }
+            }
+            adoptPlayerForVersionSwap(outgoing = livePlayer, incoming = standbyPlayer)
+            AppSettings.karaokeStatus.value = KaraokeStatus.Singing
+            scheduleNextTrackKaraokePreprocess()
+        } finally {
+            if (!committed) {
+                standbyPlayer.stop()
+                standbyPlayer.clearMediaItems()
+                standbyPlayer.volume = 1f
+                standbyPlayer.setPlaybackSpeed(baseSpeed)
+                livePlayer.volume = 1f
+                targetDual.active = false
+                if (swappingMediaId == videoId) {
+                    swappingMediaId = null
+                }
+            }
+            loudnessA.setBlendTrim(1f)
+            loudnessB.setBlendTrim(1f)
+            remoteKaraokeSwapInFlight = false
+        }
+    }
+
+    /**
+     * Pre-processes the next queued song on the Karaoke Docker server in background priority
+     * mode once the current song is playing Karaoke, then swaps that upcoming queue slot to
+     * `bitchord://karaoke?v=...` so transitions between songs are instantaneous and continuous.
+     */
+    private fun scheduleNextTrackKaraokePreprocess() {
+        if (!RemoteKaraokeClient.isConfigured || !AppSettings.karaokeEnabled.value) {
+            remoteKaraokePreprocessJob?.cancel()
+            remoteKaraokePreprocessJob = null
+            remoteKaraokePreprocessId = null
+            return
+        }
+        val exoPlayer = player ?: return
+        val currentItem = exoPlayer.currentMediaItem ?: return
+        val nextIdx = exoPlayer.nextMediaItemIndex
+        if (nextIdx == C.INDEX_UNSET || nextIdx !in 0 until exoPlayer.mediaItemCount) {
+            remoteKaraokePreprocessJob?.cancel()
+            remoteKaraokePreprocessJob = null
+            remoteKaraokePreprocessId = null
+            return
+        }
+        val nextItem = exoPlayer.getMediaItemAt(nextIdx)
+        val nextVideoId = nextItem.mediaId
+        if (nextVideoId.isBlank() || nextVideoId == currentItem.mediaId) {
+            remoteKaraokePreprocessJob?.cancel()
+            remoteKaraokePreprocessJob = null
+            remoteKaraokePreprocessId = null
+            return
+        }
+        val nextUri = nextItem.localConfiguration?.uri
+        if (isRemoteKaraokeUri(nextUri) && RemoteKaraokeClient.videoIdFromKaraokeUri(nextUri) == nextVideoId) {
+            if (remoteKaraokePreprocessId != nextVideoId) {
+                remoteKaraokePreprocessJob?.cancel()
+                remoteKaraokePreprocessJob = null
+                remoteKaraokePreprocessId = null
+            }
+            return
+        }
+        if (remoteKaraokePreprocessId == nextVideoId && remoteKaraokePreprocessJob?.isActive == true) {
+            return
+        }
+
+        val currentVideoId = currentItem.mediaId
+        val nextTitle = nextItem.mediaMetadata.title?.toString()
+        val nextArtist = nextItem.mediaMetadata.artist?.toString()
+        val nextOriginalUri = nextUri ?: return
+        remoteKaraokePreprocessJob?.cancel()
+        remoteKaraokePreprocessId = nextVideoId
+        remoteKaraokePreprocessJob = scope.launch(Dispatchers.IO) {
+            // Debounce rapid skipping so we only pre-process what is actually queued next.
+            delay(3_000L)
+            // Wait politely until the currently playing track finishes separating on the server.
+            RemoteKaraokeClient.waitUntilTrackCached(currentVideoId, maxWaitMs = 90_000L)
+            val ready = RemoteKaraokeClient.preprocessTrack(
+                videoId = nextVideoId,
+                openAudioStream = {
+                    AudioCache.openUploadSource(this@PlaybackService, nextOriginalUri, nextVideoId)
+                },
+                trackTitle = nextTitle,
+                trackArtist = nextArtist,
+            )
+            if (!ready) return@launch
+            withContext(Dispatchers.Main) {
+                if (!AppSettings.karaokeEnabled.value ||
+                    !RemoteKaraokeClient.isConfigured ||
+                    remoteKaraokePreprocessId != nextVideoId
+                ) {
+                    return@withContext
+                }
+                val livePlayer = player ?: return@withContext
+                val liveNextIdx = livePlayer.nextMediaItemIndex
+                if (liveNextIdx == C.INDEX_UNSET ||
+                    liveNextIdx !in 0 until livePlayer.mediaItemCount ||
+                    liveNextIdx == livePlayer.currentMediaItemIndex
+                ) {
+                    return@withContext
+                }
+                val liveNextItem = livePlayer.getMediaItemAt(liveNextIdx)
+                if (liveNextItem.mediaId != nextVideoId ||
+                    isRemoteKaraokeUri(liveNextItem.localConfiguration?.uri)
+                ) {
+                    return@withContext
+                }
+                remoteKaraokeOriginals[nextVideoId] = liveNextItem
+                val karaokeUri = Uri.Builder()
+                    .scheme("bitchord")
+                    .authority("karaoke")
+                    .appendQueryParameter("v", nextVideoId)
+                    .apply {
+                        liveNextItem.mediaMetadata.title?.toString()?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("t", it) }
+                        liveNextItem.mediaMetadata.artist?.toString()?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("a", it) }
+                    }
+                    .build()
+                val karaokeNextItem = liveNextItem.buildUpon()
+                    .setUri(karaokeUri)
+                    .setMimeType(null)
+                    .build()
+                Log.i("BitChord", "Pre-swapped next queued track $nextVideoId to 4-ch karaoke cache")
+                livePlayer.replaceMediaItem(liveNextIdx, karaokeNextItem)
+
+                if (remoteKaraokeOriginals.size > 64) {
+                    val activeIds = (0 until livePlayer.mediaItemCount)
+                        .map { livePlayer.getMediaItemAt(it).mediaId }
+                        .toSet()
+                    remoteKaraokeOriginals.keys.removeAll { it !in activeIds }
+                }
+            }
+        }
+    }
+
+    /** Restore non-current playlist items swapped to `bitchord://karaoke` once Karaoke is off. */
+    private fun restoreInactiveRemoteKaraokeItems(exoPlayer: ExoPlayer) {
+        val currentIdx = exoPlayer.currentMediaItemIndex
+        for (i in 0 until exoPlayer.mediaItemCount) {
+            if (i == currentIdx) continue
+            val item = exoPlayer.getMediaItemAt(i)
+            if (isRemoteKaraokeUri(item.localConfiguration?.uri)) {
+                remoteKaraokeOriginals[item.mediaId]?.let { original ->
+                    exoPlayer.replaceMediaItem(i, original)
+                }
+            }
+        }
+    }
 
     /**
      * The sliders in the stem separator's order. With the vocals alone (a phone too slow for
@@ -928,6 +1572,13 @@ class PlaybackService : MediaLibraryService() {
     /** Tells the masks where the player is and the button what Karaoke is doing. */
     private fun publishKaraoke() {
         val exoPlayer = player ?: return
+        if (RemoteKaraokeClient.isConfigured) {
+            if (AppSettings.karaokeEnabled.value && karaokeVocalGlideJob?.isActive != true) {
+                activeDualStemMix().vocalGain = AppSettings.karaokeMix.value.vocals.coerceIn(0f, 1f)
+            }
+            return
+        }
+        if (RemoteKaraokeClient.remoteOnly) return
         val track = karaokeTrack
         track?.playheadAt(exoPlayer.currentPosition / 1000.0)
         // A tick or two of grace: the stage only reports once audio has been through it.
@@ -1308,6 +1959,7 @@ class PlaybackService : MediaLibraryService() {
             // ticks, and an unclosed one across a pause is an afternoon on the
             // lock screen arriving as an afternoon of listening.
             if (!isPlaying) ListeningRecorder.onStopped()
+            if (AppSettings.karaokeEnabled.value) karaokeMasks.onPlaybackPaused(!isPlaying)
             if (!isPlaying) resonanceThresholdJob?.cancel()
 
             // ListenBrainz: "now playing" on play/resume too, not just on
@@ -1804,27 +2456,46 @@ class PlaybackService : MediaLibraryService() {
                 )
             }
         }
-        // Karaoke on and off, its sliders, and whether it runs on the stems or the vocals
-        // alone; while on, the masks are kept ahead of the playhead and the button told what
-        // is happening.
+        // Karaoke on and off, its sliders, remote server configuration, and local engine.
+        scope.launch {
+            AppSettings.karaokeMix.drop(1).collect { mix ->
+                if (RemoteKaraokeClient.isConfigured && AppSettings.karaokeEnabled.value) {
+                    val level = mix.vocals.coerceIn(0f, 1f)
+                    karaokeVocalGlideJob?.cancel()
+                    karaokeVocalGlideJob = null
+                    activeDualStemMix().vocalGain = level
+                    val spareDual = spareDualStemMix()
+                    if (spareDual.active && !remoteKaraokeSwapInFlight) {
+                        spareDual.vocalGain = level
+                    }
+                }
+            }
+        }
         scope.launch {
             combine(
                 AppSettings.karaokeEnabled,
                 AppSettings.karaokeMix,
                 com.music.bitchord.playback.karaoke.KaraokeDevice.engine,
-            ) { _, _, _ -> }.collectLatest {
+                RemoteKaraokeClient.serverUrl,
+            ) { on, _, _, url -> on to url }.collectLatest { (on, url) ->
                 syncKaraoke()
-                while (AppSettings.karaokeEnabled.value) {
-                    publishKaraoke()
-                    delay(KARAOKE_TICK_MS)
+                if (url.isBlank() && !RemoteKaraokeClient.remoteOnly) {
+                    while (AppSettings.karaokeEnabled.value) {
+                        publishKaraoke()
+                        delay(KARAOKE_TICK_MS)
+                    }
+                    AppSettings.karaokeStatus.value = KaraokeStatus.Off
+                } else if (!on || url.isBlank()) {
+                    AppSettings.karaokeStatus.value = KaraokeStatus.Off
                 }
-                AppSettings.karaokeStatus.value = KaraokeStatus.Off
             }
         }
-        // A phone that can't run even the vocal model: off, and the button says why.
+        // A phone that can't run even the vocal model: off unless a remote Karaoke server is set.
         scope.launch {
             com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported.collect { unsupported ->
-                if (unsupported) AppSettings.karaokeEnabled.value = false
+                if (unsupported && !RemoteKaraokeClient.isConfigured) {
+                    AppSettings.karaokeEnabled.value = false
+                }
             }
         }
         // Signing in or out adds or removes Like everywhere at once.
@@ -1902,6 +2573,29 @@ class PlaybackService : MediaLibraryService() {
             // [SourceResolver.resolve]. Handled ahead of the YouTube path
             // because these carry no `v` parameter and would otherwise fall
             // straight through unresolved.
+            if (dataSpec.uri.scheme == "bitchord" && dataSpec.uri.authority == "karaoke") {
+                val karaokeId = dataSpec.uri.getQueryParameter("v")
+                    ?: throw java.io.IOException("Missing videoId on karaoke URI: ${dataSpec.uri}")
+                val streamUrl = RemoteKaraokeClient.streamUrlFor(karaokeId)
+                    ?: throw java.io.IOException("Remote Karaoke server URL not configured")
+                val headers = RemoteKaraokeClient.authHeaders() +
+                    RemoteKaraokeClient.trackMetadataHeaders(
+                        dataSpec.uri.getQueryParameter("t"),
+                        dataSpec.uri.getQueryParameter("a"),
+                    )
+                return@Resolver dataSpec.buildUpon()
+                    .setUri(Uri.parse(streamUrl))
+                    .setHttpRequestHeaders(headers)
+                    .build()
+            }
+            if (RemoteKaraokeClient.isKaraokeStreamUri(dataSpec.uri)) {
+                val headers = RemoteKaraokeClient.authHeaders()
+                return@Resolver if (headers.isEmpty()) {
+                    dataSpec
+                } else {
+                    dataSpec.buildUpon().setHttpRequestHeaders(headers).build()
+                }
+            }
             if (dataSpec.uri.authority == "source") {
                 // Direct Source Stream: an addon row is held until it is about
                 // to play, the same as a YouTube one — see [DirectSourceGate].
@@ -2225,6 +2919,9 @@ class PlaybackService : MediaLibraryService() {
             // track's bytes it is fetching; this is the seam where both are in
             // hand. See [StreamContainer].
             streamResolver.resolveDataSpec(dataSpec).also { resolved ->
+                if (RemoteKaraokeClient.isKaraokeStreamUri(dataSpec.uri)) {
+                    return@also
+                }
                 val resolvedUrl = resolved.uri.toString()
                 val mediaId = mediaIdIn(dataSpec.uri)
                 // The resolver seam is the one place where the virtual
@@ -2313,6 +3010,7 @@ class PlaybackService : MediaLibraryService() {
             transitionFilterA,
             loudnessA,
             karaokeA,
+            dualStemMixA,
             ownsSession = true,
         )
         val sparePlayer = buildPlayer(
@@ -2321,6 +3019,7 @@ class PlaybackService : MediaLibraryService() {
             transitionFilterB,
             loudnessB,
             karaokeB,
+            dualStemMixB,
             ownsSession = false,
         )
         player = exoPlayer
@@ -2680,7 +3379,20 @@ class PlaybackService : MediaLibraryService() {
             // the session player at the handoff — so the incoming track is
             // levelled on its own sink before it renders a frame, and the
             // outgoing track keeps its own gain for the rest of the blend.
-            onArmIncoming = { item, nextId -> spareLoudness().track(item.mediaId, nextId) },
+            onArmIncoming = { item, nextId ->
+                spareLoudness().track(item.mediaId, nextId)
+                val spareDual = spareDualStemMix()
+                if (RemoteKaraokeClient.isConfigured && isRemoteKaraokeUri(item.localConfiguration?.uri)) {
+                    spareDual.active = true
+                    spareDual.vocalGain = if (AppSettings.karaokeEnabled.value) {
+                        AppSettings.karaokeMix.value.vocals.coerceIn(0f, 1f)
+                    } else {
+                        1.0f
+                    }
+                } else if (!remoteKaraokeSwapInFlight) {
+                    spareDual.active = false
+                }
+            },
             onArmAutoMixIncoming = ::prefetchAutoMixIncoming,
             // Both sinks, not a role: the trim is about what the pair sums to.
             onBlendHeadroom = { trim ->
@@ -2694,7 +3406,7 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
             },
-            versionSwapActive = { versionSwapJob?.isActive == true },
+            versionSwapActive = { versionSwapJob?.isActive == true || remoteKaraokeSwapInFlight },
             // Direct Source Stream fetches the next track only in the last
             // seconds before the blend, so the marker waits for its audio:
             // a window shown over a track that may still fall back to YouTube
@@ -3414,6 +4126,7 @@ class PlaybackService : MediaLibraryService() {
         outgoing.stop()
         outgoing.clearMediaItems()
         outgoing.volume = 1f
+        spareDualStemMix().active = false
 
         swappingMediaId = null
         refreshCustomLayouts()
@@ -4732,9 +5445,10 @@ class PlaybackService : MediaLibraryService() {
         filter: TransitionFilterProcessor,
         loudness: LoudnessProcessor,
         karaoke: KaraokeProcessor,
+        dualStemMix: DualStemMixProcessor,
         ownsSession: Boolean,
     ): ExoPlayer = ExoPlayer.Builder(this)
-        .setRenderersFactory(silenceSkippingRenderers(spatial, equalizer, filter, loudness, karaoke))
+        .setRenderersFactory(silenceSkippingRenderers(spatial, equalizer, filter, loudness, karaoke, dualStemMix))
         .setMediaSourceFactory(requireNotNull(mediaSourceFactory))
         .setLoadControl(farBufferingLoadControl())
         .setAudioAttributes(AUDIO_ATTRIBUTES, /* handleAudioFocus = */ ownsSession)
@@ -4915,10 +5629,6 @@ class PlaybackService : MediaLibraryService() {
         alreadyAudible: Boolean = false,
     ) {
         val exoPlayer = player ?: return
-        // Another song: Karaoke goes off, and [syncKaraoke] below takes the cut out.
-        if (AppSettings.karaokeEnabled.value && karaokeSongId != null && mediaItem?.mediaId != karaokeSongId) {
-            AppSettings.karaokeEnabled.value = false
-        }
         syncKaraoke()
         syncBoundedContextCursor(exoPlayer, mediaItem)
         if (boundedContextWindow != null && !ListenTogether.state.value.inParty) {
@@ -8508,6 +9218,7 @@ class PlaybackService : MediaLibraryService() {
         transition: TransitionFilterProcessor,
         loudness: LoudnessProcessor,
         karaoke: KaraokeProcessor,
+        dualStemMix: DualStemMixProcessor,
     ) = object : FfmpegFallbackRenderersFactory(this) {
         init {
             // Do not force PCM_FLOAT onto an OEM speaker mixer merely because
@@ -8600,10 +9311,15 @@ class PlaybackService : MediaLibraryService() {
                 // audible one writes telemetry, so the idle player's reset
                 // cannot publish "not exact" over the playing track's verdict.
                 isAudible = { transition === activeFilter },
+                dualStemMix = dualStemMix,
             )
             // In front of everything above: a track the bit-perfect output can
             // carry skips the DSP chain and Media3's sink altogether.
-            return BitPerfectRoutingSink(precision, BitPerfectAudioSink(BitPerfectOutput.forContext(context), idleScheduler = AndroidIdleReleaseScheduler()))
+            return BitPerfectRoutingSink(
+                precision,
+                BitPerfectAudioSink(BitPerfectOutput.forContext(context), idleScheduler = AndroidIdleReleaseScheduler()),
+                bypassBitPerfect = { dualStemMix.active },
+            )
         }
     }
 
@@ -8845,6 +9561,7 @@ class PlaybackService : MediaLibraryService() {
             transitionFilterA,
             loudnessA,
             karaokeA,
+            dualStemMixA,
             ownsSession = true,
         )
         val newSpare = buildPlayer(
@@ -8853,6 +9570,7 @@ class PlaybackService : MediaLibraryService() {
             transitionFilterB,
             loudnessB,
             karaokeB,
+            dualStemMixB,
             ownsSession = false,
         )
         player = newActive
@@ -9717,6 +10435,14 @@ class PlaybackService : MediaLibraryService() {
         serviceLyricsJob = null
         serviceLyrics = null
         cancelPrefetch()
+        remoteKaraokePreprocessJob?.cancel()
+        remoteKaraokePreprocessJob = null
+        remoteKaraokePreprocessId = null
+        remoteKaraokeJob?.cancel()
+        remoteKaraokeJob = null
+        remoteKaraokeTargetId = null
+        karaokeVocalGlideJob?.cancel()
+        karaokeVocalGlideJob = null
         smartBufferJob?.cancel()
         smartBufferJob = null
         smartBufferFor = null
@@ -12206,6 +12932,9 @@ class PlaybackService : MediaLibraryService() {
     private companion object {
         /** How often Karaoke's masks hear the playhead and its button its status. */
         const val KARAOKE_TICK_MS = 250L
+
+        /** Segment duration of the remote Karaoke server's CMAF fMP4 HLS stream. */
+        private const val REMOTE_KARAOKE_HLS_SEG_MS = 6_000L
 
         const val MEDIA_ROOT_ID = "root"
         const val MEDIA_RECENTS_ID = "recents"

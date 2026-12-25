@@ -18,7 +18,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.HomeShelf
@@ -74,8 +74,8 @@ fun TvLibraryScreen(
     modifier: Modifier = Modifier,
 ) {
     TvChromePinned()
-    val signedIn by viewModel.signedIn.collectAsState()
-    val libraryState by viewModel.library.collectAsState()
+    val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
+    val libraryState by viewModel.library.collectAsStateWithLifecycle()
     val library = (libraryState as? UiState.Success)?.data
     val scope = rememberCoroutineScope()
     var menuSong by remember { mutableStateOf<Song?>(null) }
@@ -110,7 +110,7 @@ fun TvLibraryScreen(
             contentPadding = PaddingValues(start = TvDimensions.SafeMarginHorizontal - 10.dp, end = 6.dp, bottom = 32.dp, top = 5.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            items(categories, key = { it.key }) { category ->
+            items(categories, key = { it.key }, contentType = { "category" }) { category ->
                 TvListRow(
                     title = category.title,
                     resting = if (category.key == selected.key) Color.White.copy(alpha = 0.12f) else Color.Transparent,
@@ -118,7 +118,7 @@ fun TvLibraryScreen(
                     onClick = { selectedKey = category.key },
                 )
             }
-            item(key = "downloads") {
+            item(key = "downloads", contentType = "nav") {
                 TvListRow(
                     title = "Downloaded",
                     resting = Color.Transparent,
@@ -126,7 +126,7 @@ fun TvLibraryScreen(
                     onClick = { onNavigateToDetail("local:downloads", "Downloaded", "", null, BrowseType.PLAYLIST) },
                 )
             }
-            item(key = "device") {
+            item(key = "device", contentType = "nav") {
                 TvListRow(
                     title = "On This Device",
                     resting = Color.Transparent,
@@ -135,7 +135,7 @@ fun TvLibraryScreen(
                 )
             }
             if (!signedIn) {
-                item(key = "signin") {
+                item(key = "signin", contentType = "nav") {
                     TvListRow(
                         title = "Sign In…",
                         resting = Color.Transparent,
@@ -175,6 +175,7 @@ fun TvLibraryScreen(
                 is LibraryCategory.Collection -> TvLibraryGrid(
                     shelf = selected.shelf,
                     onPlaySong = { play(listOf(it), 0) },
+                    onSongMenu = { menuSong = it },
                     onNavigateToDetail = onNavigateToDetail,
                 )
             }
@@ -208,7 +209,7 @@ private fun TvRecentlyPlayed(
     onSongMenu: (Song) -> Unit,
 ) {
     LaunchedEffect(Unit) { viewModel.loadHistory() }
-    val history by viewModel.history.collectAsState()
+    val history by viewModel.history.collectAsStateWithLifecycle()
     when (val state = history) {
         UiState.Loading -> TvPaneLoading()
         is UiState.Error -> TvErrorState(message = state.message, onRetry = { viewModel.loadHistory() })
@@ -237,7 +238,11 @@ private fun TvLibrarySongs(
         contentPadding = PaddingValues(start = 16.dp, end = TvDimensions.SafeMarginHorizontal, top = 5.dp, bottom = 38.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        itemsIndexed(songs, key = { index, song -> "${song.videoId}#$index" }) { index, song ->
+        itemsIndexed(
+            songs,
+            key = { index, song -> "${song.videoId}#$index" },
+            contentType = { _, _ -> "song" },
+        ) { index, song ->
             TvSongRow(
                 song = song,
                 isCurrent = song.videoId == playingId,
@@ -254,6 +259,7 @@ private fun TvLibrarySongs(
 private fun TvLibraryGrid(
     shelf: HomeShelf,
     onPlaySong: (Song) -> Unit,
+    onSongMenu: (Song) -> Unit,
     onNavigateToDetail: (browseId: String, title: String, subtitle: String, thumbnailUrl: String?, type: BrowseType) -> Unit,
 ) {
     LazyVerticalGrid(
@@ -263,7 +269,11 @@ private fun TvLibraryGrid(
         horizontalArrangement = Arrangement.spacedBy(TvDimensions.CardSpacing),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        items(shelf.items, key = { it.browseId ?: it.videoId ?: it.title }) { item ->
+        items(
+            shelf.items,
+            key = { it.browseId ?: it.videoId ?: it.title },
+            contentType = { if (it.browseId?.startsWith("UC") == true) "artist" else "lockup" },
+        ) { item ->
             val artist = item.browseId?.startsWith("UC") == true
             TvLockup(
                 title = item.title,
@@ -272,6 +282,7 @@ private fun TvLibraryGrid(
                 circle = artist,
                 width = 120.dp,
                 onClick = { openShelfItem(item, onPlaySong, onNavigateToDetail) },
+                onLongClick = item.toSong()?.let { song -> { onSongMenu(song) } },
             )
         }
     }

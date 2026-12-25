@@ -17,7 +17,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,6 +28,7 @@ import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.MoodGenre
@@ -61,10 +61,10 @@ fun TvExploreScreen(
     modifier: Modifier = Modifier,
 ) {
     LaunchedEffect(Unit) { viewModel.onExploreShown() }
-    val selected by viewModel.selectedMoodGenre.collectAsState()
+    val selected by viewModel.selectedMoodGenre.collectAsStateWithLifecycle()
     val mood = selected
     if (mood == null) {
-        val explore by viewModel.explore.collectAsState()
+        val explore by viewModel.explore.collectAsStateWithLifecycle()
         TvMoodGrid(
             state = explore,
             onCategory = viewModel::openMoodGenre,
@@ -93,6 +93,12 @@ private fun TvMoodGrid(
 ) {
     val gridState = rememberLazyGridState()
     TvChromeScrollEffect(gridState)
+    val moods = remember(state) {
+        (state as? UiState.Success)?.data
+            ?.flatMap(MoodGenreSection::items)
+            ?.distinctBy { it.browseId to it.params }
+            .orEmpty()
+    }
 
     LazyVerticalGrid(
         state = gridState,
@@ -108,7 +114,7 @@ private fun TvMoodGrid(
         verticalArrangement = Arrangement.spacedBy(MOOD_SPACING),
     ) {
         when (state) {
-            UiState.Loading -> items(16) {
+            UiState.Loading -> items(16, key = { "placeholder#$it" }, contentType = { "placeholder" }) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -117,12 +123,11 @@ private fun TvMoodGrid(
                         .background(Color.White.copy(alpha = 0.06f)),
                 )
             }
-            is UiState.Error -> item(span = { GridItemSpan(maxLineSpan) }) {
+            is UiState.Error -> item(key = "error", span = { GridItemSpan(maxLineSpan) }, contentType = "error") {
                 TvErrorState(message = state.message, onRetry = onRetry, modifier = Modifier.padding(top = 48.dp))
             }
             is UiState.Success -> {
-                val moods = state.data.flatMap(MoodGenreSection::items).distinctBy { it.browseId to it.params }
-                items(moods, key = { "${it.browseId}|${it.params}" }) { item ->
+                items(moods, key = { "${it.browseId}|${it.params}" }, contentType = { "mood" }) { item ->
                     TvMoodCard(item = item, onClick = { onCategory(item) })
                 }
             }
@@ -139,7 +144,7 @@ private fun TvMoodPage(
     onNavigateToNowPlaying: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shelves by viewModel.moodGenreShelves.collectAsState()
+    val shelves by viewModel.moodGenreShelves.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var menuSong by remember { mutableStateOf<Song?>(null) }
 

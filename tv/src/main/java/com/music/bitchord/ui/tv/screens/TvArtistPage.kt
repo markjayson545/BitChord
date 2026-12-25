@@ -4,7 +4,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -35,6 +34,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -42,10 +42,12 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.music.bitchord.data.canvas.AppleArtistArt
 import com.music.bitchord.data.canvas.AppleArtistArtRepository
@@ -57,6 +59,8 @@ import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.model.artworkAt
+import com.music.bitchord.data.settings.TvSettings
+import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.components.ProvideTvComfortScrolling
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvArtwork
@@ -74,6 +78,7 @@ import com.music.bitchord.ui.tv.components.tvLift
 import com.music.bitchord.ui.tv.components.tvPlatter
 import com.music.bitchord.ui.tv.theme.TvDimensions
 import com.music.bitchord.ui.tv.theme.TvGlass
+import com.music.bitchord.ui.tv.theme.TvThemeColors
 import com.music.bitchord.ui.tv.theme.TvType
 import kotlinx.coroutines.launch
 
@@ -124,128 +129,127 @@ internal fun TvArtistContent(
     val scope = rememberCoroutineScope()
     TvChromeScrollEffect(listState)
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val heroHeight = maxHeight * 0.68f
-        ProvideTvComfortScrolling(top = 38.dp, bottom = 77.dp) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 45.dp),
-                verticalArrangement = Arrangement.spacedBy(TvDimensions.ShelfSpacing - 11.dp),
-            ) {
-                item(key = "hero", contentType = "hero") {
-                    TvArtistHero(
-                        name = page?.title ?: title,
-                        heroUrl = appleArt?.heroUrl ?: (page?.thumbnailUrl ?: artworkUrl).artworkAt(1280),
-                        appleArt = appleArt,
-                        stats = listOfNotNull(page?.monthlyListenerCount, page?.subscriberCountText).joinToString(" · "),
-                        height = heroHeight,
-                        canPlay = songs.isNotEmpty(),
-                        subscribed = page?.subscription?.subscribed,
-                        onPlay = { onPlay(songs, 0) },
-                        onShuffle = { onShuffle(songs) },
-                        onToggleSubscription = onToggleSubscription,
-                        onActionsFocused = { scope.launch { listState.animateScrollToItem(0) } },
-                    )
-                }
+    val uiScale by TvSettings.tvUiScale.collectAsStateWithLifecycle()
+    val heroHeight = (LocalConfiguration.current.screenHeightDp / uiScale).dp * 0.68f
+    ProvideTvComfortScrolling(top = 38.dp, bottom = 77.dp) {
+        LazyColumn(
+            state = listState,
+            modifier = modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 45.dp),
+            verticalArrangement = Arrangement.spacedBy(TvDimensions.ShelfSpacing - 11.dp),
+        ) {
+            item(key = "hero", contentType = "hero") {
+                TvArtistHero(
+                    name = page?.title ?: title,
+                    heroUrl = appleArt?.heroUrl ?: (page?.thumbnailUrl ?: artworkUrl).artworkAt(1280),
+                    appleArt = appleArt,
+                    stats = listOfNotNull(page?.monthlyListenerCount, page?.subscriberCountText).joinToString(" · "),
+                    height = heroHeight,
+                    canPlay = songs.isNotEmpty(),
+                    subscribed = page?.subscription?.subscribed,
+                    onPlay = { onPlay(songs, 0) },
+                    onShuffle = { onShuffle(songs) },
+                    onToggleSubscription = onToggleSubscription,
+                    onActionsFocused = { scope.launch { listState.animateScrollToItem(0) } },
+                )
+            }
 
-                when (val state = page?.songs) {
-                    null, UiState.Loading -> item(key = "loading") {
-                        Box(Modifier.fillMaxWidth().padding(22.dp), contentAlignment = Alignment.Center) {
-                            TvActivityIndicator()
-                        }
-                    }
-                    is UiState.Error -> item(key = "error") {
-                        TvErrorState(message = state.message, onRetry = onRetry, modifier = Modifier.height(208.dp))
-                    }
-                    is UiState.Success -> Unit
-                }
-
-                if (topRelease != null) {
-                    item(key = "latest", contentType = "latest") {
-                        Column {
-                            TvShelfTitle(title = "Latest Release")
-                            TvLatestRelease(
-                                item = topRelease,
-                                onClick = { openShelfItem(topRelease, { onPlay(listOf(it), 0) }, onNavigateToDetail) },
-                                modifier = Modifier.padding(
-                                    start = TvDimensions.SafeMarginHorizontal,
-                                    top = 11.dp,
-                                    bottom = 6.dp,
-                                ),
-                            )
-                        }
+            when (val state = page?.songs) {
+                null, UiState.Loading -> item(key = "loading", contentType = "loading") {
+                    Box(Modifier.fillMaxWidth().padding(22.dp), contentAlignment = Alignment.Center) {
+                        TvActivityIndicator()
                     }
                 }
+                is UiState.Error -> item(key = "error", contentType = "error") {
+                    TvErrorState(message = state.message, onRetry = onRetry, modifier = Modifier.height(208.dp))
+                }
+                is UiState.Success -> Unit
+            }
 
-                if (songs.isNotEmpty()) {
-                    item(key = "topSongs", contentType = "topSongs") {
-                        val top = remember(songs) { songs.take(MaxTopSongs) }
-                        val columns = remember(top) { top.chunked(SongsPerColumn) }
-                        Column {
-                            TvShelfTitle(title = "Top Songs")
-                            TvRow(
-                                items = columns,
-                                key = { it.first().videoId },
-                                spacing = 19.dp,
-                                top = 8.dp,
-                                bottom = 8.dp,
-                            ) { _, column ->
-                                Column(modifier = Modifier.width(304.dp)) {
-                                    column.forEach { song ->
-                                        TvSongRow(
-                                            song = song,
-                                            showArtwork = true,
-                                            isCurrent = song.videoId == playingId,
-                                            isPlaying = isPlaying,
-                                            onClick = { onPlay(top, top.indexOf(song)) },
-                                            onLongClick = { onSongMenu(song) },
-                                        )
-                                    }
+            if (topRelease != null) {
+                item(key = "latest", contentType = "latest") {
+                    Column {
+                        TvShelfTitle(title = "Latest Release")
+                        TvLatestRelease(
+                            item = topRelease,
+                            onClick = { openShelfItem(topRelease, { onPlay(listOf(it), 0) }, onNavigateToDetail) },
+                            modifier = Modifier.padding(
+                                start = TvDimensions.SafeMarginHorizontal,
+                                top = 11.dp,
+                                bottom = 6.dp,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            if (songs.isNotEmpty()) {
+                item(key = "topSongs", contentType = "topSongs") {
+                    val top = remember(songs) { songs.take(MaxTopSongs) }
+                    val columns = remember(top) { top.chunked(SongsPerColumn) }
+                    Column {
+                        TvShelfTitle(title = "Top Songs")
+                        TvRow(
+                            items = columns,
+                            key = { it.first().videoId },
+                            spacing = 19.dp,
+                            top = 8.dp,
+                            bottom = 8.dp,
+                        ) { _, column ->
+                            Column(modifier = Modifier.width(304.dp)) {
+                                column.forEach { song ->
+                                    TvSongRow(
+                                        song = song,
+                                        showArtwork = true,
+                                        isCurrent = song.videoId == playingId,
+                                        isPlaying = isPlaying,
+                                        onClick = { onPlay(top, top.indexOf(song)) },
+                                        onLongClick = { onSongMenu(song) },
+                                    )
                                 }
                             }
                         }
                     }
                 }
+            }
 
-                sections.forEachIndexed { index, shelf ->
-                    if (shelf.items.isEmpty()) return@forEachIndexed
-                    item(key = "section#$index", contentType = "section") {
-                        val artists = shelf.items.count { it.browseId?.startsWith("UC") == true } * 2 > shelf.items.size
-                        TvShelf(
-                            title = shelf.title,
-                            subtitle = shelf.subtitle.takeIf { it.isNotBlank() },
-                            items = shelf.items,
-                            key = { it.videoId ?: it.browseId ?: it.title },
-                        ) { item ->
-                            TvLockup(
-                                title = item.title,
-                                subtitle = if (artists) null else item.subtitle,
-                                artworkUrl = item.thumbnailUrl,
-                                circle = artists,
-                                width = if (artists) 120.dp else 131.dp,
-                                onClick = { openShelfItem(item, { onPlay(listOf(it), 0) }, onNavigateToDetail) },
-                            )
-                        }
+            sections.forEachIndexed { index, shelf ->
+                if (shelf.items.isEmpty()) return@forEachIndexed
+                item(key = "section#$index", contentType = "section") {
+                    val artists = shelf.items.count { it.browseId?.startsWith("UC") == true } * 2 > shelf.items.size
+                    TvShelf(
+                        title = shelf.title,
+                        subtitle = shelf.subtitle.takeIf { it.isNotBlank() },
+                        items = shelf.items,
+                        key = { it.videoId ?: it.browseId ?: it.title },
+                    ) { item ->
+                        TvLockup(
+                            title = item.title,
+                            subtitle = if (artists) null else item.subtitle,
+                            artworkUrl = item.thumbnailUrl,
+                            circle = artists,
+                            width = if (artists) 120.dp else 131.dp,
+                            onClick = { openShelfItem(item, { onPlay(listOf(it), 0) }, onNavigateToDetail) },
+                        )
                     }
                 }
+            }
 
-                val about = page?.description?.takeIf { it.isNotBlank() }
-                val stats = listOfNotNull(page?.monthlyListenerCount, page?.subscriberCountText)
-                if (about != null || stats.isNotEmpty()) {
-                    item(key = "about", contentType = "about") {
-                        Column {
-                            TvShelfTitle(title = "About ${page?.title ?: title}")
-                            TvAbout(
-                                text = about,
-                                stats = stats,
-                                modifier = Modifier.padding(
-                                    start = TvDimensions.SafeMarginHorizontal - 13.dp,
-                                    end = TvDimensions.SafeMarginHorizontal,
-                                    top = 8.dp,
-                                ),
-                            )
-                        }
+            val about = page?.description?.takeIf { it.isNotBlank() }
+            val stats = listOfNotNull(page?.monthlyListenerCount, page?.subscriberCountText)
+            if (about != null || stats.isNotEmpty()) {
+                item(key = "about", contentType = "about") {
+                    Column {
+                        TvShelfTitle(title = "About ${page?.title ?: title}")
+                        TvAbout(
+                            text = about,
+                            stats = stats,
+                            modifier = Modifier.padding(
+                                start = TvDimensions.SafeMarginHorizontal - 13.dp,
+                                end = TvDimensions.SafeMarginHorizontal,
+                                top = 8.dp,
+                            ),
+                        )
                     }
                 }
             }
@@ -271,28 +275,48 @@ private fun TvArtistHero(
     onToggleSubscription: () -> Unit,
     onActionsFocused: () -> Unit,
 ) {
+    val perf = LocalTvPerformance.current
+    val palette = TvThemeColors.current
+    val canvasBottom = palette.canvasBottom
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(height),
     ) {
         if (!heroUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = heroUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                alignment = Alignment.TopCenter,
+            val imageModifier = if (perf.offscreenMasksEnabled) {
                 // Faded out to transparent rather than to a colour, so the photo
                 // melts into whatever canvas is behind it with no seam. The
                 // photo doesn't change, so the layer is drawn once and reused.
-                modifier = Modifier
+                Modifier
                     .fillMaxSize()
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                     .drawWithContent {
                         drawContent()
                         drawRect(HeroSide)
                         drawRect(HeroFoot, blendMode = BlendMode.DstIn)
-                    },
+                    }
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .drawWithCache {
+                        val scrim = Brush.verticalGradient(
+                            0.45f to Color.Transparent,
+                            1f to canvasBottom,
+                        )
+                        onDrawWithContent {
+                            drawContent()
+                            drawRect(HeroSide)
+                            drawRect(scrim)
+                        }
+                    }
+            }
+            AsyncImage(
+                model = heroUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alignment = Alignment.TopCenter,
+                modifier = imageModifier,
             )
         }
         Column(
@@ -367,7 +391,7 @@ private fun TvLatestRelease(item: ShelfItem, onClick: () -> Unit, modifier: Modi
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        TvArtwork(url = item.thumbnailUrl, shape = RoundedCornerShape(8.dp), modifier = Modifier.size(106.dp))
+        TvArtwork(url = item.thumbnailUrl, px = 256, shape = RoundedCornerShape(8.dp), modifier = Modifier.size(106.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = item.title,

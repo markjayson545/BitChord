@@ -52,6 +52,7 @@ import java.nio.ByteBuffer
 internal class BitPerfectRoutingSink(
     private val normal: AudioSink,
     private val bitPerfect: BitPerfectAudioSink,
+    private val bypassBitPerfect: () -> Boolean = { false },
 ) : AudioSink {
 
     private var active: AudioSink = normal
@@ -66,7 +67,7 @@ internal class BitPerfectRoutingSink(
 
     override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) {
         lastConfig = audioSinkConfig
-        val target = if (bitPerfect.canAccept(audioSinkConfig.format)) {
+        val target = if (!bypassBitPerfect() && bitPerfect.canAccept(audioSinkConfig.format)) {
             try {
                 bitPerfect.configure(audioSinkConfig)
                 bitPerfect
@@ -165,7 +166,7 @@ internal class BitPerfectRoutingSink(
     override fun handleDiscontinuity() = active.handleDiscontinuity()
 
     override fun supportsFormat(format: Format): Boolean =
-        bitPerfect.canAccept(format) || normal.supportsFormat(format)
+        (!bypassBitPerfect() && bitPerfect.canAccept(format)) || normal.supportsFormat(format)
 
     /**
      * Answered for the exclusive output first: this is what tells a FLAC
@@ -173,7 +174,7 @@ internal class BitPerfectRoutingSink(
      * hand over a 24-bit sample intact.
      */
     override fun getFormatSupport(format: Format): Int =
-        if (bitPerfect.canAccept(format)) {
+        if (!bypassBitPerfect() && bitPerfect.canAccept(format)) {
             AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
         } else {
             normal.getFormatSupport(format)

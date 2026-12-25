@@ -6,21 +6,20 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.State
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.music.bitchord.ui.tv.LocalTvPerformance
+import com.music.bitchord.ui.tv.LocalTvScreenVisible
 
 /**
  * Animated mini 3-bar equalizer indicator that displays next to the active playing song title,
@@ -35,57 +34,79 @@ fun TvMiniEqualizer(
     barWidth: Dp = 2.dp,
     barSpacing: Dp = 2.dp,
 ) {
-    val transition = rememberInfiniteTransition(label = "miniEqTransition")
+    val animate = isPlaying && LocalTvScreenVisible.current && !LocalTvPerformance.current.reduceAnimation
 
-    val bar1Height by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.95f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 420, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "bar1",
-    )
+    val bar1: State<Float>
+    val bar2: State<Float>
+    val bar3: State<Float>
+    if (animate) {
+        val transition = rememberInfiniteTransition(label = "miniEqTransition")
 
-    val bar2Height by transition.animateFloat(
-        initialValue = 0.85f,
-        targetValue = 0.25f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 350, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "bar2",
-    )
+        bar1 = transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 0.95f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 420, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "bar1",
+        )
 
-    val bar3Height by transition.animateFloat(
-        initialValue = 0.40f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 480, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "bar3",
-    )
+        bar2 = transition.animateFloat(
+            initialValue = 0.85f,
+            targetValue = 0.25f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 350, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "bar2",
+        )
 
-    val heights = if (isPlaying) {
-        listOf(bar1Height, bar2Height, bar3Height)
+        bar3 = transition.animateFloat(
+            initialValue = 0.40f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 480, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "bar3",
+        )
     } else {
-        listOf(0.40f, 0.70f, 0.40f)
+        bar1 = rememberUpdatedState(if (isPlaying) 0.55f else 0.40f)
+        bar2 = rememberUpdatedState(if (isPlaying) 0.85f else 0.70f)
+        bar3 = rememberUpdatedState(if (isPlaying) 0.65f else 0.40f)
     }
 
-    Row(
-        modifier = modifier.height(maxHeight),
-        horizontalArrangement = Arrangement.spacedBy(barSpacing),
-        verticalAlignment = Alignment.Bottom,
-    ) {
-        heights.forEach { fraction ->
-            Box(
-                modifier = Modifier
-                    .width(barWidth)
-                    .height(maxHeight * fraction)
-                    .clip(RoundedCornerShape(1.5.dp))
-                    .background(barColor),
-            )
-        }
+    val totalWidth = barWidth * 3 + barSpacing * 2
+
+    Canvas(modifier = modifier.size(width = totalWidth, height = maxHeight)) {
+        val bw = barWidth.toPx()
+        val bs = barSpacing.toPx()
+        val mh = size.height
+        val cornerRadius = CornerRadius(1.5.dp.toPx())
+
+        val h1 = mh * bar1.value
+        drawRoundRect(
+            color = barColor,
+            topLeft = Offset(0f, mh - h1),
+            size = Size(bw, h1),
+            cornerRadius = cornerRadius,
+        )
+
+        val h2 = mh * bar2.value
+        drawRoundRect(
+            color = barColor,
+            topLeft = Offset(bw + bs, mh - h2),
+            size = Size(bw, h2),
+            cornerRadius = cornerRadius,
+        )
+
+        val h3 = mh * bar3.value
+        drawRoundRect(
+            color = barColor,
+            topLeft = Offset((bw + bs) * 2f, mh - h3),
+            size = Size(bw, h3),
+            cornerRadius = cornerRadius,
+        )
     }
 }

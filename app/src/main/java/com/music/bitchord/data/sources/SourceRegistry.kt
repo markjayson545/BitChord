@@ -137,6 +137,9 @@ object SourceRegistry {
 
     private const val TAG = "BitChord"
 
+    private val initLock = Any()
+
+    @Volatile
     private lateinit var prefs: SharedPreferences
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -154,23 +157,27 @@ object SourceRegistry {
     private var instances: Map<String, MusicSource> = emptyMap()
 
     fun init(context: Context) {
-        // Same repair and degradation as AuthStore; see EncryptedPrefs.
-        prefs = EncryptedPrefs.open(context, "bitchord_sources", "bitchord_sources_plain")
+        synchronized(initLock) {
+            if (::prefs.isInitialized) return
+            // Same repair and degradation as AuthStore; see EncryptedPrefs.
+            val openedPrefs = EncryptedPrefs.open(context, "bitchord_sources", "bitchord_sources_plain")
 
-        val stored = prefs.getString(KEY_SOURCES, null)?.let(::decodeStored) ?: emptyList()
-        val jioOptInMigrationDone = prefs.getBoolean(KEY_JIOSAAVN_OPT_IN_V1, false)
-        val after = sourcesForInit(stored, forceJioSaavnOff = !jioOptInMigrationDone)
+            val stored = openedPrefs.getString(KEY_SOURCES, null)?.let(::decodeStored) ?: emptyList()
+            val jioOptInMigrationDone = openedPrefs.getBoolean(KEY_JIOSAAVN_OPT_IN_V1, false)
+            val after = sourcesForInit(stored, forceJioSaavnOff = !jioOptInMigrationDone)
 
-        // Publish state and the migration marker in one preferences edit. If a
-        // process dies after recording the marker but before recording the
-        // disabled source, the next launch would otherwise believe the forced
-        // opt-out had already happened and silently restore the old on state.
-        publish(after, persist = false)
-        if (after != stored || !jioOptInMigrationDone) {
-            prefs.edit()
-                .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), after))
-                .putBoolean(KEY_JIOSAAVN_OPT_IN_V1, true)
-                .apply()
+            // Publish state and the migration marker in one preferences edit. If a
+            // process dies after recording the marker but before recording the
+            // disabled source, the next launch would otherwise believe the forced
+            // opt-out had already happened and silently restore the old on state.
+            publish(after, persist = false)
+            if (after != stored || !jioOptInMigrationDone) {
+                openedPrefs.edit()
+                    .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), after))
+                    .putBoolean(KEY_JIOSAAVN_OPT_IN_V1, true)
+                    .apply()
+            }
+            prefs = openedPrefs
         }
     }
 

@@ -4,13 +4,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -25,6 +26,9 @@ import androidx.tv.material3.darkColorScheme
 import com.music.bitchord.R
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
+import com.music.bitchord.ui.tv.DeviceType
+import com.music.bitchord.ui.tv.LocalTvPerformance
+import com.music.bitchord.ui.tv.TvPerformanceConfig
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Immutable palette data class — one instance per theme variant
@@ -534,8 +538,15 @@ val LocalTvFontFamily = compositionLocalOf { TvSFProDisplay }
 fun BitChordTvTheme(
     content: @Composable () -> Unit,
 ) {
-    val tvThemeId by TvSettings.tvTheme.collectAsState()
-    val tvUiScale by TvSettings.tvUiScale.collectAsState()
+    val tvThemeId by TvSettings.tvTheme.collectAsStateWithLifecycle()
+    val tvUiScale by TvSettings.tvUiScale.collectAsStateWithLifecycle()
+    val reduceAnimation by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val isLowRam = remember(context) { DeviceType.isLowRam(context) }
+    val perfConfig = remember(isLowRam, reduceAnimation, reduceDynamicBlur) {
+        TvPerformanceConfig(isLowRam, reduceAnimation, reduceDynamicBlur)
+    }
 
     val palette = when (tvThemeId.lowercase()) {
         "pure_black", "oled", "pure_black_oled" -> TvOledPalette
@@ -573,6 +584,7 @@ fun BitChordTvTheme(
         LocalTvColors provides palette,
         LocalTvFontFamily provides TvSFProDisplay,
         LocalDensity provides scaledDensity,
+        LocalTvPerformance provides perfConfig,
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

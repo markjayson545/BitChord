@@ -41,6 +41,9 @@ object TvSettings {
     val tvVideoAuto1080p = MutableStateFlow(true)
     val tvNavLayout = MutableStateFlow("left_rail")
     val tvPlayerStyle = MutableStateFlow(TvPlayerStyle.DEFAULT)
+    val tvNowPlayingPopupEnabled = MutableStateFlow(true)
+    val karaokeServerUrl = MutableStateFlow("")
+    val karaokeServerToken = MutableStateFlow("")
 
     /** UI density/scale multiplier for the TV layout: 0.8 (Small) → 1.0 (Normal) → 1.2 (Large) → 1.4 (XL). */
     val tvUiScale = MutableStateFlow(1.0f)
@@ -66,6 +69,13 @@ object TvSettings {
         tvPlayerStyle.value = runCatching {
             TvPlayerStyle.valueOf(prefs.getString(KEY_TV_PLAYER_STYLE, null) ?: TvPlayerStyle.DEFAULT.name)
         }.getOrDefault(TvPlayerStyle.DEFAULT)
+        tvNowPlayingPopupEnabled.value = prefs.getBoolean(KEY_TV_NOW_PLAYING_POPUP, true)
+        karaokeServerUrl.value = prefs.getString(KEY_KARAOKE_SERVER_URL, "") ?: ""
+        karaokeServerToken.value = prefs.getString(KEY_KARAOKE_SERVER_TOKEN, "") ?: ""
+        com.music.bitchord.playback.karaoke.RemoteKaraokeClient.configure(
+            karaokeServerUrl.value,
+            karaokeServerToken.value,
+        )
     }
 
     fun init(context: Context) {
@@ -162,6 +172,34 @@ object TvSettings {
     fun setTvPlayerStyle(style: TvPlayerStyle) {
         tvPlayerStyle.value = style
         save { putString(KEY_TV_PLAYER_STYLE, style.name) }
+    }
+
+    fun setTvNowPlayingPopupEnabled(enabled: Boolean) {
+        tvNowPlayingPopupEnabled.value = enabled
+        save { putBoolean(KEY_TV_NOW_PLAYING_POPUP, enabled) }
+    }
+
+    fun setKaraokeServerUrl(url: String) {
+        val normalized = com.music.bitchord.playback.karaoke.RemoteKaraokeClient.normalizeUrl(url)
+        karaokeServerUrl.value = normalized
+        save { putString(KEY_KARAOKE_SERVER_URL, normalized) }
+        com.music.bitchord.playback.karaoke.RemoteKaraokeClient.configure(
+            normalized,
+            karaokeServerToken.value,
+        )
+        if (normalized.isBlank()) {
+            AppSettings.karaokeEnabled.value = false
+        }
+    }
+
+    fun setKaraokeServerToken(token: String) {
+        val trimmed = token.trim()
+        karaokeServerToken.value = trimmed
+        save { putString(KEY_KARAOKE_SERVER_TOKEN, trimmed) }
+        com.music.bitchord.playback.karaoke.RemoteKaraokeClient.configure(
+            karaokeServerUrl.value,
+            trimmed,
+        )
     }
 
     /**
@@ -301,4 +339,7 @@ object TvSettings {
     private const val KEY_TV_VIDEO_AUTO_1080P = "tv_video_auto_1080p"
     private const val KEY_TV_NAV_LAYOUT = "tv_nav_layout"
     private const val KEY_TV_PLAYER_STYLE = "tv_player_style"
+    private const val KEY_TV_NOW_PLAYING_POPUP = "tv_now_playing_popup"
+    private const val KEY_KARAOKE_SERVER_URL = "tv_karaoke_server_url"
+    private const val KEY_KARAOKE_SERVER_TOKEN = "tv_karaoke_server_token"
 }

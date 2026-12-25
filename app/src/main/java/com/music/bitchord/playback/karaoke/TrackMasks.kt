@@ -21,7 +21,14 @@ import kotlin.math.roundToInt
  * [step] does one unit of work (or none) and is driven by [KaraokeMasks] on its single
  * inference thread; [sharesAt] is called from the audio thread.
  */
-class TrackMasks(private val compute: (index: Int) -> Result) : KaraokeMaskSource {
+class TrackMasks(
+    private val lookaheadWindows: Int = 3,
+    private val compute: (index: Int) -> Result,
+) : KaraokeMaskSource {
+
+    init {
+        require(lookaheadWindows >= 1) { "lookaheadWindows must be at least 1" }
+    }
 
     class Window(val startSeconds: Double, val stems: StemSeparator.Stems) {
         val endSeconds: Double get() = startSeconds + stems.frames / MODEL_FPS
@@ -85,10 +92,28 @@ class TrackMasks(private val compute: (index: Int) -> Result) : KaraokeMaskSourc
         // model bin nearest its frequency.
         val scale = sampleRate / MODEL_RATE
         val bins = StemSeparator.BINS
-        for (bin in 0 until bins) {
-            val source = (bin * scale + 0.5).toInt().coerceAtMost(bins - 1)
-            for (stem in 0 until StemSeparator.STEMS) {
-                into[stem * bins + bin] = stems.share(stem, channel, source, frame) / 255f
+        if (stems.vocalsOnly) {
+            val chBase = channel * bins
+            val drumsOff = StemSeparator.DRUMS * bins
+            val bassOff = StemSeparator.BASS * bins
+            val otherOff = StemSeparator.OTHER * bins
+            val vocalsOff = StemSeparator.VOCALS * bins
+            val raw = stems.values
+            val totalFrames = stems.frames
+            for (bin in 0 until bins) {
+                val source = (bin * scale + 0.5).toInt().coerceAtMost(bins - 1)
+                val v = raw[(chBase + source) * totalFrames + frame].toInt() and 0xFF
+                into[drumsOff + bin] = 0f
+                into[bassOff + bin] = 0f
+                into[vocalsOff + bin] = v / 255f
+                into[otherOff + bin] = (255 - v) / 255f
+            }
+        } else {
+            for (bin in 0 until bins) {
+                val source = (bin * scale + 0.5).toInt().coerceAtMost(bins - 1)
+                for (stem in 0 until StemSeparator.STEMS) {
+                    into[stem * bins + bin] = stems.share(stem, channel, source, frame) / 255f
+                }
             }
         }
         return true
@@ -99,9 +124,9 @@ class TrackMasks(private val compute: (index: Int) -> Result) : KaraokeMaskSourc
      * sink already past what is done, the three from where it will be once one more is.
      */
     private fun neededIndices(): IntRange {
-        val ahead = if (windowFor(wantedSeconds) != null) 0.0 else computeSeconds
+        val ahead = if (windowFor(wantedSeconds) != null) 0.0 else minOf(computeSeconds, STEP_SECONDS * 0.5)
         val first = indexAt(wantedSeconds + ahead)
-        return first..first + 2
+        return first..(first + lookaheadWindows - 1)
     }
 
     /** The window a frame at [seconds] reads, by index. */

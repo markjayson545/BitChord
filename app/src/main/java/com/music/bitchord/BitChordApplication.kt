@@ -1,6 +1,9 @@
 package com.music.bitchord
 
+import android.app.ActivityManager
 import android.app.Application
+import android.app.UiModeManager
+import android.content.pm.PackageManager
 import androidx.annotation.OptIn
 import androidx.compose.ui.ComposeUiFlags
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -68,6 +71,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
     @kotlin.OptIn(ExperimentalComposeUiApi::class)
     override fun onCreate() {
         super.onCreate()
+        val isTv = isTvDevice()
         // The player is drawn by the shared UI module; this is what it reads
         // underneath — settings, the Canvas decoder, outputs, the party.
         AndroidStreamHooks.installEarly()
@@ -77,7 +81,9 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // BitChord Connect: the desktop app on the same network finds this
         // phone while the process is up. Keys are read lazily off disk here;
         // the server itself starts on IO.
-        com.music.bitchord.connect.LanConnect.init(this)
+        if (!isTv) {
+            com.music.bitchord.connect.LanConnect.init(this)
+        }
         // The shared data layer (lyrics, the YouTube Music client) logs to
         // logcat on debug builds only, as the app's own DebugLog always has.
         if (BuildConfig.DEBUG) {
@@ -119,14 +125,16 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // stream resolution is authenticated from the first play onwards.
         authStore = AuthStore(this)
         com.music.bitchord.data.discord.SuperProperties.init(this)
+        // Store applicationContext so lazy CanvasCache access can initialize on demand
+        // without blocking cold start.
+        CanvasCache.prepare(this)
         // Opened off the main thread, alongside everything below: none of these
         // reads a setting or the session, and between them they are the slowest
         // opens at startup — SourceRegistry's encrypted store most of all.
         // Started only once [AuthStore] exists, because both encrypted stores
         // share one keystore master key and a first launch must not have two
-        // threads racing to create it. Joined before onCreate returns, so
-        // nothing that runs after startup can see any of them half open.
-        val backgroundInit = thread(name = "startup-init") {
+        // threads racing to create it.
+        thread(name = "startup-init") {
             SourceRegistry.init(this)
             AndroidStreamHooks.initInnerTubeX(this)
             // Its own directory: canvas clips are looping video, not audio, and
@@ -164,7 +172,9 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // After AppSettings: fetches Automix's models as soon as Automix is on,
         // rather than waiting for the first song it would mix.
         com.music.bitchord.playback.karaoke.KaraokeDevice.install(this)
-        com.music.bitchord.playback.smart.AutomixModels.install(this)
+        if (!isTv || AppSettings.smartFadeEnabled.value || AppSettings.karaokeFeature.value) {
+            com.music.bitchord.playback.smart.AutomixModels.install(this)
+        }
         // Restores the addon token, so the first search after a process restart
         // doesn't have to attest the device again.
         com.music.bitchord.data.sources.addon.AddonAuth.init(this)
@@ -184,19 +194,14 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // by [Song.toMediaItem], so it has to be open before the restart
         // snapshot below is turned back into queue items.
         OriginalVersion.init(this)
-        // What's already saved to Downloads, and the playlist sync that reads
-        // it. Both parsed on their own thread: [Downloads.init] decodes three
-        // JSON blobs whose size follows the size of someone's download library,
-        // and doing that between process start and the first frame is a cost
-        // that only grows with use.
-        //
-        // Started here rather than in [backgroundInit] because PlaylistSync
-        // reads a setting as well as the record, so it has to follow
-        // [AppSettings.init] above; joined below, so everything after startup —
-        // including the orphan reclamation, which treats the record as its list
-        // of live files — still sees a fully loaded one.
-        val recordInit = thread(name = "startup-records") {
-            Downloads.init(this)
+        // What's already saved to Downloads, followed by reclaiming orphaned
+        // packages and artwork. Decoded off the main thread so cold start never
+        // blocks on JSON parsing or directory cleanup; reclamation runs directly
+        // after [Downloads.init] so it always sees the loaded record.
+        CoroutineScope(Dispatchers.IO).launch {
+            Downloads.init(this@BitChordApplication)
+            Downloads.reclaimOrphanedPackages(this@BitChordApplication)
+            Downloads.reclaimOrphanedArtwork(this@BitChordApplication)
         }
         // The device's own listening record. Opened here rather than in
         // PlaybackService because the Replay page reads it from the UI side and
@@ -228,31 +233,18 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
                 loader.diskCache?.clear()
             }
         }
-        recordInit.join()
         // Deliberately still on the main thread: init registers a lifecycle
-        // observer, and Android refuses addObserver off it. The join above is
-        // what lets it read a record that is already loaded rather than racing
-        // the decode.
-        PlaylistSync.init(this)
-        // Before anything could run a scheduled backup: its worker reads the
-        // account and the schedule this loads.
-        com.music.bitchord.data.backup.DriveBackup.init(this)
+        // observer, and Android refuses addObserver off it.
+        if (!isTv) {
+            PlaylistSync.init(this)
+            // Before anything could run a scheduled backup: its worker reads the
+            // account and the schedule this loads.
+            com.music.bitchord.data.backup.DriveBackup.init(this)
+        }
         // Initialize LastFM with saved settings if available
         initLastfm()
         // The public "apps open right now" count; see Presence.
         com.music.bitchord.data.presence.AndroidPresence.install(this)
-        backgroundInit.join()
-        // Offline packages no record points at are reclaimed away from the
-        // startup path: a save interrupted by process death, or a re-download
-        // whose directory moved, leaves the whole package — segments, lyrics
-        // and cover — with nothing that will ever read it. Deliberately after
-        // [Downloads.init] (the record is the reference) and off the joined
-        // thread, because deleting files is not something the first frame should
-        // wait for, and the age guard means nothing in flight can match.
-        CoroutineScope(Dispatchers.IO).launch {
-            Downloads.reclaimOrphanedPackages(this@BitChordApplication)
-            Downloads.reclaimOrphanedArtwork(this@BitChordApplication)
-        }
         // Listens queued before the app was killed go out now rather than
         // waiting for the next play to trigger a flush. Off the joined thread:
         // a service that is slow to answer must not delay the first frame.
@@ -296,8 +288,10 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
      * Naming a directory alongside it keeps that cache somewhere identifiable
      * rather than in the process's temp dir.
      */
-    override fun newImageLoader(context: PlatformContext): ImageLoader =
-        ImageLoader.Builder(context)
+    override fun newImageLoader(context: PlatformContext): ImageLoader {
+        val isTv = isTvDevice()
+        val isLowRam = isLowRamDevice()
+        return ImageLoader.Builder(context)
             // Covers on the WebDAV server need the credential or every one
             // of them 401s — which reads as "this track has no artwork".
             // Coil's own transport never sees Http.client's interceptor, so
@@ -318,20 +312,45 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             }
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizePercent(context, 0.20)
+                    .maxSizePercent(
+                        context,
+                        when {
+                            isLowRam -> 0.10
+                            isTv -> 0.12
+                            else -> 0.20
+                        },
+                    )
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(100L * 1024 * 1024)
+                    .maxSizeBytes(
+                        when {
+                            isLowRam -> 32L * 1024 * 1024
+                            isTv -> 40L * 1024 * 1024
+                            else -> 100L * 1024 * 1024
+                        },
+                    )
                     .build()
             }
             // Covers arriving with a hard cut read as the list flickering as
-            // it scrolls; a short fade reads as them developing.
-            .crossfade(200)
+            // it scrolls; a short fade reads as them developing. Disabled on
+            // low-RAM devices to avoid extra blend passes.
+            .let { if (isLowRam) it.crossfade(false) else it.crossfade(200) }
             .allowHardware(!emulatedGpu)
             .build()
+    }
+
+    private fun isTvDevice(): Boolean {
+        val uiMode = getSystemService(UiModeManager::class.java)?.currentModeType
+        return uiMode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            packageManager.hasSystemFeature("android.hardware.type.television")
+    }
+
+    private fun isLowRamDevice(): Boolean =
+        getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
 
     /**
      * Whether graphics here go through an emulator's GL translator rather than

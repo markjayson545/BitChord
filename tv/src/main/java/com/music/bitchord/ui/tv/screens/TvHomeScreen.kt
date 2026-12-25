@@ -12,7 +12,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.HomeShelf
@@ -51,8 +51,8 @@ fun TvHomeScreen(
     onNavigateToNowPlaying: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val homeState by viewModel.home.collectAsState()
-    val loadingMore by viewModel.homeLoadingMore.collectAsState()
+    val homeState by viewModel.home.collectAsStateWithLifecycle()
+    val loadingMore by viewModel.homeLoadingMore.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var menuSong by remember { mutableStateOf<Song?>(null) }
 
@@ -178,6 +178,7 @@ internal fun TvShelfFeed(
                     subtitle = shelf.subtitle.takeIf { it.isNotBlank() },
                     items = shelf.items,
                     key = { it.itemKey() },
+                    contentType = { "card" },
                 ) { item ->
                     TvCard(
                         title = item.title,
@@ -193,6 +194,7 @@ internal fun TvShelfFeed(
                     subtitle = shelf.subtitle.takeIf { it.isNotBlank() },
                     items = shelf.items,
                     key = { it.itemKey() },
+                    contentType = { "artist" },
                 ) { item ->
                     TvLockup(
                         title = item.title,
@@ -208,6 +210,7 @@ internal fun TvShelfFeed(
                     subtitle = shelf.subtitle.takeIf { it.isNotBlank() },
                     items = shelf.items,
                     key = { it.itemKey() },
+                    contentType = { "lockup" },
                 ) { item ->
                     TvLockup(
                         title = item.title,

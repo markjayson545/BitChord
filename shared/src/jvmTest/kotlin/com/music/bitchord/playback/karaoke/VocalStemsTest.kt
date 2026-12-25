@@ -25,6 +25,8 @@ class VocalStemsTest {
     fun `the voice share is the vocals, the rest is other, and drums and bass are empty`() {
         val mask = mask(5)
         val stems = vocalStems(mask, 5)
+        assertEquals(true, stems.vocalsOnly)
+        assertEquals(CHANNELS * BINS * 5, stems.values.size)
         for (channel in 0 until CHANNELS) {
             for (bin in listOf(0, 1, 700, BINS - 1)) {
                 for (frame in 0 until 5) {
