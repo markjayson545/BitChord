@@ -44,6 +44,13 @@ object TvSettings {
     val tvNowPlayingPopupEnabled = MutableStateFlow(true)
     val karaokeServerUrl = MutableStateFlow("")
     val karaokeServerToken = MutableStateFlow("")
+    val karaokePreloadCount = MutableStateFlow(2)
+    val karaokeAlwaysWait = MutableStateFlow(false)
+    val guestWebEnabled = MutableStateFlow(false)
+    val guestWebUrl = MutableStateFlow("")
+    val guestAllowPlayNext = MutableStateFlow(true)
+    val guestPlayNextLimit = MutableStateFlow(1)
+    val guestShowToasts = MutableStateFlow(true)
 
     /** UI density/scale multiplier for the TV layout: 0.8 (Small) → 1.0 (Normal) → 1.2 (Large) → 1.4 (XL). */
     val tvUiScale = MutableStateFlow(1.0f)
@@ -72,10 +79,19 @@ object TvSettings {
         tvNowPlayingPopupEnabled.value = prefs.getBoolean(KEY_TV_NOW_PLAYING_POPUP, true)
         karaokeServerUrl.value = prefs.getString(KEY_KARAOKE_SERVER_URL, "") ?: ""
         karaokeServerToken.value = prefs.getString(KEY_KARAOKE_SERVER_TOKEN, "") ?: ""
+        karaokePreloadCount.value = prefs.getInt(KEY_KARAOKE_PRELOAD_COUNT, 2).coerceIn(0, 5)
+        karaokeAlwaysWait.value = prefs.getBoolean(KEY_KARAOKE_ALWAYS_WAIT, false)
+        guestWebEnabled.value = prefs.getBoolean(KEY_GUEST_WEB_ENABLED, false)
+        guestWebUrl.value = prefs.getString(KEY_GUEST_WEB_URL, "") ?: ""
+        guestAllowPlayNext.value = prefs.getBoolean(KEY_GUEST_ALLOW_PLAY_NEXT, true)
+        guestPlayNextLimit.value = prefs.getInt(KEY_GUEST_PLAY_NEXT_LIMIT, 1).coerceIn(1, 5)
+        guestShowToasts.value = prefs.getBoolean(KEY_GUEST_SHOW_TOASTS, true)
         com.music.bitchord.playback.karaoke.RemoteKaraokeClient.configure(
             karaokeServerUrl.value,
             karaokeServerToken.value,
         )
+        com.music.bitchord.playback.karaoke.RemoteKaraokeClient.setPreloadCount(karaokePreloadCount.value)
+        com.music.bitchord.playback.karaoke.RemoteKaraokeClient.setAlwaysWaitForKaraoke(karaokeAlwaysWait.value)
     }
 
     fun init(context: Context) {
@@ -340,6 +356,60 @@ object TvSettings {
     private const val KEY_TV_NAV_LAYOUT = "tv_nav_layout"
     private const val KEY_TV_PLAYER_STYLE = "tv_player_style"
     private const val KEY_TV_NOW_PLAYING_POPUP = "tv_now_playing_popup"
+    fun setKaraokePreloadCount(count: Int) {
+        val clamped = count.coerceIn(0, 5)
+        karaokePreloadCount.value = clamped
+        save { putInt(KEY_KARAOKE_PRELOAD_COUNT, clamped) }
+        com.music.bitchord.playback.karaoke.RemoteKaraokeClient.setPreloadCount(clamped)
+    }
+
+    fun setKaraokeAlwaysWait(enabled: Boolean) {
+        karaokeAlwaysWait.value = enabled
+        save { putBoolean(KEY_KARAOKE_ALWAYS_WAIT, enabled) }
+        com.music.bitchord.playback.karaoke.RemoteKaraokeClient.setAlwaysWaitForKaraoke(enabled)
+    }
+
+    fun setGuestWebEnabled(enabled: Boolean) {
+        guestWebEnabled.value = enabled
+        save { putBoolean(KEY_GUEST_WEB_ENABLED, enabled) }
+    }
+
+    fun setGuestWebUrl(url: String) {
+        val normalized = com.music.bitchord.ui.tv.guest.TvGuestBridge.normalizeHttpUrl(url)
+        guestWebUrl.value = normalized
+        save { putString(KEY_GUEST_WEB_URL, normalized) }
+    }
+
+    fun setGuestAllowPlayNext(enabled: Boolean) {
+        guestAllowPlayNext.value = enabled
+        save { putBoolean(KEY_GUEST_ALLOW_PLAY_NEXT, enabled) }
+        com.music.bitchord.ui.tv.guest.TvGuestBridge.pushSettingsUpdate()
+    }
+
+    fun setGuestPlayNextLimit(limit: Int) {
+        val clamped = limit.coerceIn(1, 5)
+        guestPlayNextLimit.value = clamped
+        save { putInt(KEY_GUEST_PLAY_NEXT_LIMIT, clamped) }
+        com.music.bitchord.ui.tv.guest.TvGuestBridge.pushSettingsUpdate()
+    }
+
+    fun setGuestShowToasts(enabled: Boolean) {
+        guestShowToasts.value = enabled
+        save { putBoolean(KEY_GUEST_SHOW_TOASTS, enabled) }
+    }
+
+    fun effectiveGuestWebUrl(): String =
+        guestWebUrl.value.ifBlank {
+            com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeServerUrl.value)
+        }
+
     private const val KEY_KARAOKE_SERVER_URL = "tv_karaoke_server_url"
     private const val KEY_KARAOKE_SERVER_TOKEN = "tv_karaoke_server_token"
+    private const val KEY_KARAOKE_PRELOAD_COUNT = "tv_karaoke_preload_count"
+    private const val KEY_KARAOKE_ALWAYS_WAIT = "tv_karaoke_always_wait"
+    private const val KEY_GUEST_WEB_ENABLED = "tv_guest_web_enabled"
+    private const val KEY_GUEST_WEB_URL = "tv_guest_web_url"
+    private const val KEY_GUEST_ALLOW_PLAY_NEXT = "tv_guest_allow_play_next"
+    private const val KEY_GUEST_PLAY_NEXT_LIMIT = "tv_guest_play_next_limit"
+    private const val KEY_GUEST_SHOW_TOASTS = "tv_guest_show_toasts"
 }

@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.media3.session.MediaController
 import com.music.bitchord.R
+import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.playback.PlayerState
@@ -189,6 +190,41 @@ fun TvApp(
     val update by viewModel.updateAvailable.collectAsStateWithLifecycle()
     var updateDismissed by remember { mutableStateOf(false) }
 
+    val guestWebEnabled by TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
+    val guestWebUrl by TvSettings.guestWebUrl.collectAsStateWithLifecycle()
+    val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
+    val guestToast by com.music.bitchord.ui.tv.guest.TvGuestBridge.guestToast.collectAsStateWithLifecycle()
+    var showGuestQrDialog by remember { mutableStateOf(false) }
+    val appContext = androidx.compose.ui.platform.LocalContext.current
+
+    LaunchedEffect(guestWebEnabled, guestWebUrl, karaokeServerUrl) {
+        if (guestWebEnabled && guestWebUrl.isBlank()) {
+            val extras = listOfNotNull(
+                com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeServerUrl)
+                    .takeIf { it.isNotBlank() },
+            )
+            val found = com.music.bitchord.ui.tv.guest.GuestWebDiscovery.findFirst(
+                context = appContext,
+                extraCandidateUrls = extras,
+            )
+            if (found != null) {
+                TvSettings.setGuestWebUrl(found.url)
+            }
+        }
+    }
+
+    LaunchedEffect(guestWebEnabled, guestWebUrl, karaokeServerUrl, mediaController, playerState) {
+        val effective = guestWebUrl.ifBlank {
+            com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeServerUrl)
+        }
+        com.music.bitchord.ui.tv.guest.TvGuestBridge.bind(
+            enabled = guestWebEnabled,
+            serverUrl = effective,
+            mediaController = mediaController,
+            playerState = playerState,
+        )
+    }
+
     val spatialAudio by TvSettings.spatialAudioEnabled.collectAsStateWithLifecycle()
     LaunchedEffect(spatialAudio) {
         com.music.bitchord.ui.tv.audio.TvSpatialAudioEngine.setEnabled(spatialAudio)
@@ -271,6 +307,7 @@ fun TvApp(
                                 mediaController = mediaController,
                                 playerState = playerState,
                                 onBack = { isNowPlayingOpen = false },
+                                onShowGuestQr = { showGuestQrDialog = true },
                             )
                         }
                     }
@@ -292,6 +329,30 @@ fun TvApp(
         val pendingUpdate = update
         if (pendingUpdate != null && !updateDismissed && !isRunningSetup && !showAccountDialog) {
             TvUpdateDialog(update = pendingUpdate, onDismiss = { updateDismissed = true })
+        }
+
+        if (showGuestQrDialog && !isRunningSetup) {
+            com.music.bitchord.ui.tv.dialogs.TvGuestQrPopupDialog(
+                onDismiss = { showGuestQrDialog = false },
+            )
+        }
+
+        val currentGuestToast = guestToast
+        if (currentGuestToast != null && !isRunningSetup) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 24.dp)
+                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+            ) {
+                androidx.compose.material3.Text(
+                    text = currentGuestToast,
+                    style = com.music.bitchord.ui.tv.theme.TvType.Callout,
+                    color = TvGlass.TextPrimary,
+                )
+            }
         }
     }
 }

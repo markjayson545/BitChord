@@ -18,12 +18,19 @@ class TvStartup : Initializer<Unit> {
         // On-device ML Karaoke is not feasible across TV hardware; enforce remote server only.
         RemoteKaraokeClient.remoteOnly = true
         TvSettings.init(context)
+        com.music.bitchord.connect.LanConnect.init(context)
         if (TvSettings.karaokeServerUrl.value.isBlank()) {
             AppSettings.karaokeEnabled.value = false
         }
         TvUsbMusic.install()
-        // A looping canvas clip at 24 fps is plenty behind the player and spares the TV GPU.
-        if (DeviceType.isTv(context)) CanvasPlaybackLimits.maxFrameRate = 24
+        // Cap decorative looping canvas clips on TV so they do not compete with the compositor or lyrics.
+        if (DeviceType.isTv(context)) {
+            CanvasPlaybackLimits.maxFrameRate = 24
+            CanvasPlaybackLimits.maxVideoWidth = 540
+            CanvasPlaybackLimits.maxVideoHeight = 540
+            CanvasPlaybackLimits.maxVideoBitrate = 2_500_000
+            CanvasPlaybackLimits.useCompactBuffer = true
+        }
         if (DeviceType.isLowRam(context)) {
             val prefs = context.getSharedPreferences("bitchord_settings", Context.MODE_PRIVATE)
             if (!prefs.getBoolean("tv_low_ram_defaults_applied", false)) {

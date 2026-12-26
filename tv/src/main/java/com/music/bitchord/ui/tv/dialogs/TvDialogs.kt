@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +40,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Laptop
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.ManageAccounts
@@ -84,6 +87,7 @@ import com.music.bitchord.BuildConfig
 import com.music.bitchord.auth.GoogleAccountSession
 import com.music.bitchord.auth.WebSessionMode
 import com.music.bitchord.auth.YouTubeProfile
+import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvPinThrottle
@@ -101,6 +105,7 @@ import com.music.bitchord.ui.tv.components.TvArtwork
 import com.music.bitchord.ui.tv.components.TvButton
 import com.music.bitchord.ui.tv.components.TvDialog
 import com.music.bitchord.ui.tv.components.TvDialogButton
+import com.music.bitchord.ui.tv.components.TvListHeader
 import com.music.bitchord.ui.tv.components.TvListRow
 import com.music.bitchord.ui.tv.components.TvTextField
 import com.music.bitchord.ui.tv.components.tvClick
@@ -1351,5 +1356,932 @@ fun TvLyricsSourcesDialog(onDismiss: () -> Unit) {
         TvDialogButton(text = "Reset to Default", onClick = AppSettings::resetLyricsSourceSettings)
         Spacer(modifier = Modifier.height(6.dp))
         TvDialogButton(text = "Done", onClick = onDismiss)
+    }
+}
+
+private fun formatConnectDeviceLabel(platform: String, form: String): String = when {
+    form == "tv" -> "Android TV"
+    platform.equals("windows", ignoreCase = true) -> "Windows PC"
+    platform.equals("macos", ignoreCase = true) -> if (form == "desktop") "Mac Desktop" else "MacBook"
+    platform.equals("linux", ignoreCase = true) -> if (form == "desktop") "Linux PC" else "Linux Laptop"
+    form == "tablet" -> "Android Tablet"
+    form == "phone" -> "Android Phone"
+    form == "desktop" -> "Desktop PC"
+    else -> "Laptop"
+}
+
+private fun connectFormIcon(form: String) = when (form) {
+    "tv" -> Icons.Rounded.Tv
+    "desktop" -> Icons.Rounded.Computer
+    "phone", "tablet" -> Icons.Rounded.PhoneAndroid
+    else -> Icons.Rounded.Laptop
+}
+
+@Composable
+private fun TvConnectPairingBanner(
+    pairing: com.music.bitchord.connect.TvConnectPairing,
+    onCancel: () -> Unit,
+    onDismissResult: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(TvGlass.Fill)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        when (pairing.status) {
+            com.music.bitchord.connect.TvPairingStatus.CONNECTING -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    TvActivityIndicator(size = 18.dp)
+                    Text(
+                        text = "Connecting to ${pairing.name}…",
+                        style = TvType.Callout,
+                        color = TvGlass.TextPrimary,
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                TvDialogButton(text = "Cancel", onClick = onCancel)
+            }
+            com.music.bitchord.connect.TvPairingStatus.WAITING -> {
+                Text(
+                    text = "Pairing with ${pairing.name}",
+                    style = TvType.Caption.copy(fontWeight = FontWeight.W600),
+                    color = TvGlass.TextSecondary,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                val formattedCode = remember(pairing.code) {
+                    pairing.code.orEmpty().chunked(3).joinToString(" ")
+                }
+                Text(
+                    text = formattedCode,
+                    style = TvType.Title.copy(
+                        fontSize = 36.sp,
+                        lineHeight = 42.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 4.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = TvGlass.TextPrimary,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Check ${pairing.name} shows the same code, and tap Pair there.",
+                    style = TvType.Callout,
+                    color = TvGlass.TextSecondary,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                TvDialogButton(text = "Cancel", onClick = onCancel)
+            }
+            com.music.bitchord.connect.TvPairingStatus.PAIRED -> {
+                Text(
+                    text = "Paired with ${pairing.name}",
+                    style = TvType.Callout.copy(fontWeight = FontWeight.W600),
+                    color = TvGlass.TextPrimary,
+                )
+            }
+            com.music.bitchord.connect.TvPairingStatus.DECLINED -> {
+                Text(
+                    text = "${pairing.name} declined pairing.",
+                    style = TvType.Callout,
+                    color = TvGlass.TextSecondary,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                TvDialogButton(text = "Dismiss", onClick = onDismissResult)
+            }
+            com.music.bitchord.connect.TvPairingStatus.FAILED -> {
+                Text(
+                    text = pairing.message ?: "Couldn't pair with ${pairing.name}.",
+                    style = TvType.Callout,
+                    color = TvGlass.TextSecondary,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                TvDialogButton(text = "Dismiss", onClick = onDismissResult)
+            }
+        }
+    }
+}
+
+/**
+ * D-pad-accessible BitChord Connect settings, mirroring `ConnectSettingsPage.tsx`
+ * from official BitChord-PC: TV discovers and pairs with phones on the network,
+ * shows the 6-digit pairing code while the phone confirms, and supports manual IP.
+ */
+@Composable
+fun TvConnectSettingsDialog(onDismiss: () -> Unit) {
+    val enabled by LanConnect.enabled.collectAsStateWithLifecycle()
+    val name by LanConnect.name.collectAsStateWithLifecycle()
+    val devices by LanConnect.devices.collectAsStateWithLifecycle()
+    val outboundPairing by LanConnect.outboundPairing.collectAsStateWithLifecycle()
+    val speakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+    val scanning by LanConnect.scanning.collectAsStateWithLifecycle()
+    val connectError by LanConnect.error.collectAsStateWithLifecycle()
+
+    LaunchedEffect(enabled) {
+        if (enabled) LanConnect.rescan()
+    }
+
+    var renaming by remember { mutableStateOf(false) }
+    var draftName by remember(name) { mutableStateOf(name) }
+    var manualOpen by remember { mutableStateOf(false) }
+    var manualHost by remember { mutableStateOf("") }
+    var selectedPairedId by remember { mutableStateOf<String?>(null) }
+
+    if (renaming) {
+        val save = {
+            LanConnect.rename(draftName.takeIf { it.isNotBlank() })
+            renaming = false
+        }
+        TvDialog(
+            title = "Rename This TV",
+            message = "What phones call this TV in BitChord Connect.",
+            onDismissRequest = { renaming = false },
+        ) {
+            TvTextField(
+                value = draftName,
+                onValueChange = { draftName = it.take(60) },
+                placeholder = "Android TV",
+                onImeAction = save,
+                modifier = Modifier.tvInitialFocus(),
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            TvDialogButton(text = "Save", onClick = save)
+            Spacer(modifier = Modifier.height(6.dp))
+            TvDialogButton(text = "Cancel", onClick = { renaming = false })
+        }
+        return
+    }
+
+    if (manualOpen) {
+        val connect = {
+            val trimmed = manualHost.trim()
+            if (trimmed.isNotEmpty()) {
+                LanConnect.connectManual(trimmed)
+                manualOpen = false
+            }
+        }
+        TvDialog(
+            title = "Connect by IP",
+            message = "Enter your phone's IP address (port 47231 is used by default).",
+            onDismissRequest = { manualOpen = false },
+        ) {
+            TvTextField(
+                value = manualHost,
+                onValueChange = { manualHost = it },
+                placeholder = "192.168.1.50 or 192.168.1.50:47231",
+                onImeAction = connect,
+                modifier = Modifier.tvInitialFocus(),
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            TvDialogButton(text = "Connect", enabled = manualHost.isNotBlank(), onClick = connect)
+            Spacer(modifier = Modifier.height(6.dp))
+            TvDialogButton(text = "Cancel", onClick = { manualOpen = false })
+        }
+        return
+    }
+
+    val selectedPaired = selectedPairedId?.let { id -> devices.firstOrNull { it.id == id && it.paired } }
+    if (selectedPaired != null) {
+        val isSpeaker = speakerPeer == selectedPaired.id
+        TvDialog(
+            title = selectedPaired.name,
+            message = formatConnectDeviceLabel(selectedPaired.platform, selectedPaired.form),
+            onDismissRequest = { selectedPairedId = null },
+        ) {
+            if (selectedPaired.connected) {
+                TvDialogButton(
+                    text = if (isSpeaker) "Take Back to TV" else "Play on ${selectedPaired.name}",
+                    initialFocus = true,
+                    onClick = {
+                        if (isSpeaker) LanConnect.takeBack() else LanConnect.transferTo(selectedPaired.id)
+                        selectedPairedId = null
+                    },
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+            TvDialogButton(
+                text = "Forget",
+                destructive = true,
+                initialFocus = !selectedPaired.connected,
+                onClick = {
+                    LanConnect.forget(selectedPaired.id)
+                    selectedPairedId = null
+                },
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            TvDialogButton(text = "Back", onClick = { selectedPairedId = null })
+        }
+        return
+    }
+
+    val pairedDevices = devices.filter { it.paired }
+    val foundDevices = devices.filter { !it.paired }
+
+    TvDialog(
+        title = "BitChord Connect",
+        message = "Find and pair with BitChord on your phone over Wi-Fi, hotspot, or USB tether.",
+        width = 560.dp,
+        onDismissRequest = onDismiss,
+    ) {
+        val activePairing = outboundPairing
+        if (activePairing != null) {
+            TvConnectPairingBanner(
+                pairing = activePairing,
+                onCancel = LanConnect::cancelPairing,
+                onDismissResult = LanConnect::clearPairingResult,
+            )
+        }
+
+        val err = connectError
+        if (err != null && activePairing == null) {
+            TvListRow(
+                title = err,
+                value = "Dismiss",
+                onClick = LanConnect::clearError,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 310.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            item(key = "connect_enabled", contentType = "toggle") {
+                TvListRow(
+                    title = "Find Phones on This Network",
+                    value = if (enabled) "On" else "Off",
+                    modifier = Modifier.tvInitialFocus(),
+                    onClick = { LanConnect.setEnabled(!enabled) },
+                )
+            }
+            item(key = "connect_name", contentType = "info") {
+                TvListRow(
+                    title = "This TV's Name",
+                    value = name,
+                    subtitle = "Select to rename",
+                    onClick = {
+                        draftName = name
+                        renaming = true
+                    },
+                )
+            }
+
+            item(key = "hdr_your_phones", contentType = "header") {
+                TvListHeader("Your Phones")
+            }
+            if (pairedDevices.isEmpty()) {
+                item(key = "paired_empty", contentType = "empty") {
+                    TvListRow(
+                        title = "No phones paired yet",
+                        subtitle = "Open BitChord on your phone on this network, then pair it below.",
+                        enabled = false,
+                        onClick = {},
+                    )
+                }
+            } else {
+                items(
+                    items = pairedDevices,
+                    key = { "paired_${it.id}" },
+                    contentType = { "paired" },
+                ) { device ->
+                    val status = when {
+                        speakerPeer == device.id -> "Playing on ${device.name}"
+                        device.connected -> {
+                            val title = device.state?.takeIf { it.active && it.playing }?.track?.title
+                            if (title != null) "Playing $title" else "Connected"
+                        }
+                        else -> "Not on this network"
+                    }
+                    TvListRow(
+                        title = device.name,
+                        subtitle = status,
+                        value = if (device.connected) "Options" else "Forget",
+                        leadingIcon = connectFormIcon(device.form),
+                        onClick = { selectedPairedId = device.id },
+                    )
+                }
+            }
+
+            if (enabled) {
+                item(key = "hdr_found", contentType = "header") {
+                    TvListHeader("Phones on This Network")
+                }
+                if (foundDevices.isEmpty()) {
+                    item(key = "found_empty", contentType = "empty") {
+                        TvListRow(
+                            title = if (scanning) "Scanning…" else "No new phones found",
+                            subtitle = "Keep BitChord open on your phone, or use Connect by IP.",
+                            enabled = false,
+                            onClick = {},
+                        )
+                    }
+                } else {
+                    items(
+                        items = foundDevices,
+                        key = { "found_${it.id}" },
+                        contentType = { "found" },
+                    ) { device ->
+                        TvListRow(
+                            title = device.name,
+                            subtitle = "BitChord for Android · Select to pair",
+                            value = "Pair",
+                            leadingIcon = connectFormIcon(device.form),
+                            onClick = { LanConnect.pair(device.id) },
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (enabled) {
+                TvButton(
+                    text = if (scanning) "Scanning…" else "Rescan",
+                    enabled = !scanning,
+                    onClick = LanConnect::rescan,
+                    modifier = Modifier.weight(1f),
+                )
+                TvButton(
+                    text = "Connect by IP",
+                    onClick = {
+                        manualHost = ""
+                        manualOpen = true
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            TvButton(
+                text = "Done",
+                isPrimary = true,
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+/**
+ * TV's Devices picker, mirroring `DevicesButton.tsx` from official BitChord-PC:
+ * switch playback between This TV and connected phones, pair nearby phones,
+ * or jump into Connect Settings.
+ */
+@Composable
+fun TvConnectDevicesDialog(
+    onDismiss: () -> Unit,
+    onOpenSettings: (() -> Unit)? = null,
+) {
+    val name by LanConnect.name.collectAsStateWithLifecycle()
+    val devices by LanConnect.devices.collectAsStateWithLifecycle()
+    val outboundPairing by LanConnect.outboundPairing.collectAsStateWithLifecycle()
+    val speakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        LanConnect.rescan()
+    }
+
+    val ready = devices.filter { it.paired && it.connected }
+    val found = devices.filter { !it.paired }
+    val away = devices.filter { it.paired && !it.connected }
+
+    TvDialog(
+        title = "Devices",
+        message = "Choose where BitChord plays.",
+        width = 520.dp,
+        onDismissRequest = onDismiss,
+    ) {
+        val activePairing = outboundPairing
+        if (activePairing != null) {
+            TvConnectPairingBanner(
+                pairing = activePairing,
+                onCancel = LanConnect::cancelPairing,
+                onDismissResult = LanConnect::clearPairingResult,
+            )
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 310.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            item(key = "hdr_current", contentType = "header") {
+                TvListHeader("Current Device")
+            }
+            item(key = "this_tv", contentType = "device") {
+                TvListRow(
+                    title = "This TV",
+                    subtitle = name,
+                    leadingIcon = Icons.Rounded.Tv,
+                    trailingIcon = if (speakerPeer == null) Icons.Rounded.Check else null,
+                    modifier = Modifier.tvInitialFocus(),
+                    onClick = {
+                        LanConnect.takeBack()
+                        onDismiss()
+                    },
+                )
+            }
+
+            if (ready.isNotEmpty()) {
+                item(key = "hdr_play_on", contentType = "header") {
+                    TvListHeader("Play On")
+                }
+                items(items = ready, key = { "ready_${it.id}" }, contentType = { "device" }) { device ->
+                    val active = speakerPeer == device.id
+                    val subtitle = when {
+                        active -> if (device.state?.playing == true) "Playing" else "Paused"
+                        device.state?.active == true && device.state.playing && device.state.track != null ->
+                            "Playing ${device.state.track.title}"
+                        else -> "BitChord · Same network"
+                    }
+                    TvListRow(
+                        title = device.name,
+                        subtitle = subtitle,
+                        leadingIcon = connectFormIcon(device.form),
+                        trailingIcon = if (active) Icons.Rounded.Check else null,
+                        onClick = {
+                            if (!active) LanConnect.transferTo(device.id)
+                            onDismiss()
+                        },
+                    )
+                }
+            }
+
+            if (found.isNotEmpty()) {
+                item(key = "hdr_found_devices", contentType = "header") {
+                    TvListHeader("Phones on This Network")
+                }
+                items(items = found, key = { "found_${it.id}" }, contentType = { "device" }) { device ->
+                    TvListRow(
+                        title = device.name,
+                        subtitle = "Pair to play on it",
+                        value = "Pair",
+                        leadingIcon = connectFormIcon(device.form),
+                        onClick = { LanConnect.pair(device.id) },
+                    )
+                }
+            }
+
+            if (away.isNotEmpty()) {
+                item(key = "hdr_away", contentType = "header") {
+                    TvListHeader("Paired, Not Here")
+                }
+                items(items = away, key = { "away_${it.id}" }, contentType = { "device" }) { device ->
+                    TvListRow(
+                        title = device.name,
+                        subtitle = "Open BitChord on it, on this network",
+                        leadingIcon = connectFormIcon(device.form),
+                        enabled = false,
+                        onClick = {},
+                    )
+                }
+            }
+
+            if (devices.isEmpty()) {
+                item(key = "devices_empty", contentType = "empty") {
+                    TvListRow(
+                        title = "No phones found yet",
+                        subtitle = "Open BitChord on your phone on the same Wi-Fi, hotspot, or USB tether.",
+                        enabled = false,
+                        onClick = {},
+                    )
+                }
+            }
+
+            if (onOpenSettings != null) {
+                item(key = "connect_settings", contentType = "action") {
+                    TvListRow(
+                        title = "Connect Settings",
+                        subtitle = "Name, paired phones, Connect by IP",
+                        onClick = onOpenSettings,
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        TvDialogButton(text = "Done", onClick = onDismiss)
+    }
+}
+
+/**
+ * Pure scannable QR code popup shown from TV Now Playing.
+ * Zero configuration/settings rows live here — all settings live under
+ * TV Settings → Connections → Guest Karaoke Web.
+ */
+@Composable
+fun TvGuestQrPopupDialog(onDismiss: () -> Unit) {
+    val enabled by com.music.bitchord.data.settings.TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
+    val savedUrl by com.music.bitchord.data.settings.TvSettings.guestWebUrl.collectAsStateWithLifecycle()
+    val karaokeUrl by com.music.bitchord.data.settings.TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
+    val connected by com.music.bitchord.ui.tv.guest.TvGuestBridge.connected.collectAsStateWithLifecycle()
+    val guestCount by com.music.bitchord.ui.tv.guest.TvGuestBridge.guestCount.collectAsStateWithLifecycle()
+    val qrUrl by com.music.bitchord.ui.tv.guest.TvGuestBridge.qrUrl.collectAsStateWithLifecycle()
+
+    val effectiveUrl = remember(savedUrl, karaokeUrl) {
+        savedUrl.ifBlank {
+            com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeUrl)
+        }
+    }
+    val displayQrUrl = remember(effectiveUrl, qrUrl) {
+        com.music.bitchord.ui.tv.guest.TvGuestBridge.resolveQrUrl(effectiveUrl, qrUrl)
+    }
+
+    if (!enabled || displayQrUrl.isBlank()) {
+        TvDialog(
+            title = "Guest Karaoke",
+            message = "Turn on Guest Karaoke Web in Settings → Connections so guests can scan a QR code and add songs from their phone.",
+            onDismissRequest = onDismiss,
+            width = 480.dp,
+        ) {
+            TvDialogButton(
+                text = "Close",
+                onClick = onDismiss,
+                initialFocus = true,
+                modifier = Modifier.width(220.dp),
+            )
+        }
+        return
+    }
+
+    val statusDotColor = if (connected) Color(0xFF34D399) else Color(0xFFFBBF24)
+    val statusText = when {
+        connected && guestCount > 0 -> "$guestCount singing"
+        connected -> "Ready for guests"
+        else -> "Connecting…"
+    }
+
+    TvDialog(
+        title = "Scan to Add Songs",
+        message = "Point your phone camera to search songs, preview lyrics, and join the queue.",
+        onDismissRequest = onDismiss,
+        width = 460.dp,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(204.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color.White)
+                .padding(12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            TvQrCodeView(content = displayQrUrl, size = 180.dp)
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.08f))
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(statusDotColor),
+            )
+            Text(
+                text = statusText,
+                style = TvType.Caption.copy(fontWeight = FontWeight.W600),
+                color = TvGlass.TextPrimary,
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = displayQrUrl,
+            style = TvType.Caption,
+            color = TvGlass.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.height(18.dp))
+        TvDialogButton(
+            text = "Close",
+            onClick = onDismiss,
+            initialFocus = true,
+            modifier = Modifier.width(220.dp),
+        )
+    }
+}
+
+private enum class GuestWebSettingsView { Main, FindServer, QrCode }
+
+/**
+ * Settings dialog for the companion `bitchord-karaoke-web` server.
+ * Hosts all configuration (enable toggle, LAN auto-discovery, manual URL,
+ * guest permissions, notifications, and QR preview).
+ */
+@Composable
+fun TvGuestWebSettingsDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val enabled by com.music.bitchord.data.settings.TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
+    val savedUrl by com.music.bitchord.data.settings.TvSettings.guestWebUrl.collectAsStateWithLifecycle()
+    val karaokeUrl by com.music.bitchord.data.settings.TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
+    val allowPlayNext by com.music.bitchord.data.settings.TvSettings.guestAllowPlayNext.collectAsStateWithLifecycle()
+    val playNextLimit by com.music.bitchord.data.settings.TvSettings.guestPlayNextLimit.collectAsStateWithLifecycle()
+    val showToasts by com.music.bitchord.data.settings.TvSettings.guestShowToasts.collectAsStateWithLifecycle()
+    val connected by com.music.bitchord.ui.tv.guest.TvGuestBridge.connected.collectAsStateWithLifecycle()
+    val guestCount by com.music.bitchord.ui.tv.guest.TvGuestBridge.guestCount.collectAsStateWithLifecycle()
+    val lastError by com.music.bitchord.ui.tv.guest.TvGuestBridge.lastError.collectAsStateWithLifecycle()
+
+    val effectiveUrl = remember(savedUrl, karaokeUrl) {
+        savedUrl.ifBlank {
+            com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeUrl)
+        }
+    }
+    var view by remember { mutableStateOf(GuestWebSettingsView.Main) }
+
+    when (view) {
+        GuestWebSettingsView.QrCode -> {
+            TvGuestQrPopupDialog(onDismiss = { view = GuestWebSettingsView.Main })
+            return
+        }
+        GuestWebSettingsView.FindServer -> {
+            TvGuestWebFindServerDialog(
+                initialUrl = effectiveUrl,
+                derivedKaraokeUrl = com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeUrl),
+                onSelectServer = { server ->
+                    com.music.bitchord.data.settings.TvSettings.setGuestWebUrl(server.url)
+                    com.music.bitchord.data.settings.TvSettings.setGuestWebEnabled(true)
+                    view = GuestWebSettingsView.Main
+                },
+                onSaveManual = { raw ->
+                    com.music.bitchord.data.settings.TvSettings.setGuestWebUrl(raw)
+                    com.music.bitchord.data.settings.TvSettings.setGuestWebEnabled(true)
+                    view = GuestWebSettingsView.Main
+                },
+                onClear = {
+                    com.music.bitchord.data.settings.TvSettings.setGuestWebUrl("")
+                    view = GuestWebSettingsView.Main
+                },
+                onBack = { view = GuestWebSettingsView.Main },
+            )
+            return
+        }
+        GuestWebSettingsView.Main -> Unit
+    }
+
+    val statusText = when {
+        !enabled -> "Off"
+        effectiveUrl.isBlank() -> "No server selected yet"
+        connected && guestCount > 0 -> "Connected · $guestCount singing"
+        connected -> "Connected · Ready for guests"
+        lastError != null -> "Connecting… ($lastError)"
+        else -> "Connecting…"
+    }
+
+    TvDialog(
+        title = "Guest Karaoke Web",
+        message = statusText,
+        onDismissRequest = onDismiss,
+        width = 540.dp,
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 300.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            item(key = "guest_toggle", contentType = "toggle") {
+                TvListRow(
+                    title = "Enable Guest Karaoke Web",
+                    value = if (enabled) "On" else "Off",
+                    modifier = Modifier.tvInitialFocus(),
+                    onClick = { com.music.bitchord.data.settings.TvSettings.setGuestWebEnabled(!enabled) },
+                )
+            }
+            item(key = "guest_server", contentType = "server") {
+                val hostLabel = remember(effectiveUrl) {
+                    if (effectiveUrl.isBlank()) "Find on Wi-Fi"
+                    else effectiveUrl.removePrefix("http://").removePrefix("https://").trimEnd('/')
+                }
+                TvListRow(
+                    title = "Guest Web Server",
+                    subtitle = "Automatically searches your local network",
+                    value = hostLabel,
+                    onClick = { view = GuestWebSettingsView.FindServer },
+                )
+            }
+            item(key = "guest_play_next", contentType = "toggle") {
+                TvListRow(
+                    title = "Allow \"Play Next\"",
+                    value = if (allowPlayNext) "On" else "Off",
+                    onClick = {
+                        com.music.bitchord.data.settings.TvSettings.setGuestAllowPlayNext(!allowPlayNext)
+                        com.music.bitchord.ui.tv.guest.TvGuestBridge.pushSettingsUpdate()
+                    },
+                )
+            }
+            if (allowPlayNext) {
+                item(key = "guest_play_next_limit", contentType = "option") {
+                    TvListRow(
+                        title = "Play Next Limit per Guest",
+                        subtitle = "All must finish playing before adding more",
+                        value = if (playNextLimit == 1) "1 song" else "$playNextLimit songs",
+                        onClick = {
+                            val next = if (playNextLimit >= 5) 1 else playNextLimit + 1
+                            com.music.bitchord.data.settings.TvSettings.setGuestPlayNextLimit(next)
+                        },
+                    )
+                }
+            }
+            item(key = "guest_toasts", contentType = "toggle") {
+                TvListRow(
+                    title = "Guest Notifications",
+                    value = if (showToasts) "On" else "Off",
+                    onClick = { com.music.bitchord.data.settings.TvSettings.setGuestShowToasts(!showToasts) },
+                )
+            }
+            item(key = "guest_show_qr", contentType = "action") {
+                TvListRow(
+                    title = "Show QR Code",
+                    subtitle = "Let guests scan to open the web app",
+                    value = "Open",
+                    enabled = enabled && effectiveUrl.isNotBlank(),
+                    onClick = { view = GuestWebSettingsView.QrCode },
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        TvDialogButton(text = "Done", onClick = onDismiss)
+    }
+}
+
+@Composable
+private fun TvGuestWebFindServerDialog(
+    initialUrl: String,
+    derivedKaraokeUrl: String,
+    onSelectServer: (com.music.bitchord.ui.tv.guest.DiscoveredGuestWebServer) -> Unit,
+    onSaveManual: (String) -> Unit,
+    onClear: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    var searchEpoch by remember { mutableIntStateOf(0) }
+    var discovery by remember {
+        mutableStateOf(
+            com.music.bitchord.ui.tv.guest.GuestWebDiscoveryState(
+                scanning = true,
+                scanned = 0,
+                total = 0,
+                servers = emptyList(),
+            ),
+        )
+    }
+    var showManualInput by remember { mutableStateOf(false) }
+    var manualHost by remember(initialUrl) { mutableStateOf(initialUrl) }
+
+    val extraCandidates = remember(initialUrl, derivedKaraokeUrl) {
+        listOfNotNull(
+            initialUrl.takeIf { it.isNotBlank() },
+            derivedKaraokeUrl.takeIf { it.isNotBlank() && it != initialUrl },
+        )
+    }
+
+    LaunchedEffect(searchEpoch, extraCandidates) {
+        discovery = com.music.bitchord.ui.tv.guest.GuestWebDiscoveryState(
+            scanning = true,
+            scanned = 0,
+            total = 0,
+            servers = emptyList(),
+        )
+        com.music.bitchord.ui.tv.guest.GuestWebDiscovery.discover(
+            context = context,
+            extraCandidateUrls = extraCandidates,
+        ).collect { state ->
+            discovery = state
+        }
+    }
+
+    LaunchedEffect(discovery.scanning, discovery.servers.isEmpty()) {
+        if (!discovery.scanning && discovery.servers.isEmpty()) {
+            showManualInput = true
+        }
+    }
+
+    val saveManual = {
+        val cleaned = manualHost.trim()
+        if (cleaned.isNotEmpty()) onSaveManual(cleaned)
+    }
+
+    TvDialog(
+        title = "Find Guest Web Server",
+        message = "Searching your local network for Guest Karaoke Web servers.",
+        onDismissRequest = onBack,
+        width = 512.dp,
+    ) {
+        if (discovery.scanning) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(bottom = 14.dp),
+            ) {
+                TvActivityIndicator(size = 18.dp)
+                Text(
+                    text = if (discovery.total > 0) {
+                        "Searching local network… (${discovery.scanned}/${discovery.total})"
+                    } else {
+                        "Searching local network…"
+                    },
+                    style = TvType.Callout,
+                    color = TvGlass.TextSecondary,
+                )
+            }
+        }
+
+        if (discovery.servers.isNotEmpty()) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 200.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                items(
+                    items = discovery.servers,
+                    key = { it.url },
+                    contentType = { "guest_server" },
+                ) { server ->
+                    val isCurrent = server.url == initialUrl
+                    val subtitle = if (server.tvConnected) {
+                        "Connected · ${server.latencyMs} ms"
+                    } else {
+                        "Ready · ${server.latencyMs} ms"
+                    }
+                    TvListRow(
+                        title = "${server.host}:${server.port}",
+                        subtitle = subtitle,
+                        trailingIcon = if (isCurrent) Icons.Rounded.Check else null,
+                        modifier = if (server == discovery.servers.first() && !showManualInput) {
+                            Modifier.tvInitialFocus()
+                        } else {
+                            Modifier
+                        },
+                        onClick = { onSelectServer(server) },
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        } else if (!discovery.scanning) {
+            Text(
+                text = "No Guest Karaoke Web servers found on your network. Enter a host or IP below.",
+                style = TvType.Callout,
+                color = TvGlass.TextSecondary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(bottom = 14.dp),
+            )
+        }
+
+        if (showManualInput) {
+            TvTextField(
+                value = manualHost,
+                onValueChange = { manualHost = it },
+                placeholder = "192.168.1.50:8766 or https://…",
+                onImeAction = saveManual,
+                modifier = if (discovery.servers.isEmpty()) Modifier.tvInitialFocus() else Modifier,
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            TvDialogButton(
+                text = "Save Host",
+                enabled = manualHost.isNotBlank(),
+                onClick = saveManual,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+        } else {
+            TvDialogButton(
+                text = "Enter Manually",
+                onClick = { showManualInput = true },
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+
+        TvDialogButton(
+            text = "Search Again",
+            enabled = !discovery.scanning,
+            onClick = { searchEpoch++ },
+        )
+        if (initialUrl.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            TvDialogButton(
+                text = "Clear Server",
+                destructive = true,
+                onClick = onClear,
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        TvDialogButton(text = "Back", onClick = onBack)
     }
 }

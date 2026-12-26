@@ -74,7 +74,7 @@ private const val ScrubStepMs = 10_000L
 /** How long the scrubber waits for more presses before it actually seeks. */
 private const val ScrubCommitDelayMs = 650L
 
-private enum class PlayerSheet { Menu }
+private enum class PlayerSheet { Menu, Devices, ConnectSettings }
 
 /**
  * Now Playing, as Apple Music has it on Apple TV.
@@ -94,6 +94,7 @@ fun TvNowPlayingScreen(
     mediaController: MediaController?,
     playerState: PlayerState,
     onBack: () -> Unit,
+    onShowGuestQr: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val song = playerState.song
@@ -133,6 +134,7 @@ fun TvNowPlayingScreen(
     val remoteError by RemoteKaraokeClient.lastError.collectAsStateWithLifecycle()
     val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
     val karaokeAvailable = karaokeFeature && hasRemoteKaraoke
+    val guestWebEnabled by TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
 
     LaunchedEffect(song.videoId, durationMs) {
         viewModel.loadLyrics(
@@ -164,6 +166,8 @@ fun TvNowPlayingScreen(
     val stageFocus = remember { FocusRequester() }
     val scrubberFocus = remember { FocusRequester() }
     val upNextFocus = remember { FocusRequester() }
+    val karaokeButtonFocus = remember { FocusRequester() }
+    val vocalSliderFocus = remember { FocusRequester() }
 
     val togglePlay: () -> Unit = {
         mediaController?.let { if (it.isPlaying) it.pause() else it.play() }
@@ -307,6 +311,7 @@ fun TvNowPlayingScreen(
             showLyrics = showLyrics,
             lyricsLoading = !lyricsChecked && lyrics == null && !lyricsHidden,
             controlsVisible = controlsVisible,
+            canvasPaused = upNextOpen || sheet != null,
             onSeek = { mediaController?.seekTo(it) },
             modifier = Modifier.graphicsLayer { alpha = dim },
         )
@@ -335,6 +340,8 @@ fun TvNowPlayingScreen(
                 remoteError = remoteError,
                 upNextOpen = upNextOpen,
                 scrubberFocus = scrubberFocus,
+                karaokeButtonFocus = karaokeButtonFocus,
+                vocalSliderFocus = vocalSliderFocus,
                 onScrub = scrubBy,
                 onSelectOnScrubber = {
                     if (scrubTarget != null) commitScrub() else togglePlay()
@@ -343,9 +350,9 @@ fun TvNowPlayingScreen(
                 onToggleLike = { viewModel.toggleLike(song.videoId) },
                 onToggleLyrics = { lyricsHidden = !lyricsHidden },
                 onToggleKaraoke = toggleKaraoke,
-                onAdjustVocals = adjustVocals,
-                onToggleMuteVocals = toggleMuteVocals,
                 onToggleUpNext = { upNextOpen = !upNextOpen },
+                onOpenDevices = { sheet = PlayerSheet.Devices },
+                onShowGuestQr = if (guestWebEnabled) onShowGuestQr else null,
                 onMore = { sheet = PlayerSheet.Menu },
                 upNext = {
                     TvUpNext(
@@ -355,6 +362,7 @@ fun TvNowPlayingScreen(
                         repeatMode = playerState.repeatMode,
                         autoplay = autoplay,
                         firstCardFocus = upNextFocus,
+                        scrubberFocus = scrubberFocus,
                         onJump = { index ->
                             mediaController?.seekToDefaultPosition(index)
                             mediaController?.play()
@@ -377,7 +385,27 @@ fun TvNowPlayingScreen(
             )
         }
 
-        if (!controlsVisible && karaokeEnabled) {
+        AnimatedVisibility(
+            visible = karaokeAvailable && karaokeEnabled && controlsVisible && !upNextOpen,
+            enter = if (perf.reduceAnimation) EnterTransition.None else fadeIn(tween(180)) + androidx.compose.animation.slideInHorizontally(tween(220)) { it / 2 },
+            exit = if (perf.reduceAnimation) ExitTransition.None else fadeOut(tween(160)) + androidx.compose.animation.slideOutHorizontally(tween(180)) { it / 2 },
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 22.dp, bottom = 54.dp),
+        ) {
+            TvVocalSideSlider(
+                vocalLevel = karaokeMix.vocals,
+                focusRequester = vocalSliderFocus,
+                onAdjustVocals = adjustVocals,
+                onToggleMuteVocals = toggleMuteVocals,
+                onReturnFocus = {
+                    runCatching { karaokeButtonFocus.requestFocus() }
+                        .onFailure { runCatching { scrubberFocus.requestFocus() } }
+                },
+            )
+        }
+
+        if (karaokeEnabled) {
             val statusText = tvKaraokeStatusText(
                 status = karaokeStatus,
                 remoteProgress = remoteProgress,
@@ -415,6 +443,13 @@ fun TvNowPlayingScreen(
             viewModel = viewModel,
             mediaController = mediaController,
             onToggleLike = { viewModel.toggleLike(song.videoId) },
+            onDismiss = { sheet = null },
+        )
+        PlayerSheet.Devices -> com.music.bitchord.ui.tv.dialogs.TvConnectDevicesDialog(
+            onDismiss = { sheet = null },
+            onOpenSettings = { sheet = PlayerSheet.ConnectSettings },
+        )
+        PlayerSheet.ConnectSettings -> com.music.bitchord.ui.tv.dialogs.TvConnectSettingsDialog(
             onDismiss = { sheet = null },
         )
         null -> Unit

@@ -40,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import coil3.SingletonImageLoader
 import com.music.bitchord.BuildConfig
+import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.data.AppUpdateChecker
 import com.music.bitchord.data.canvas.CanvasCache
 import com.music.bitchord.data.settings.AppSettings
@@ -61,6 +62,7 @@ import com.music.bitchord.ui.tv.components.TvListRow
 import com.music.bitchord.ui.tv.components.TvTextField
 import com.music.bitchord.ui.tv.components.tvInitialFocus
 import com.music.bitchord.ui.tv.dialogs.TvAboutDialog
+import com.music.bitchord.ui.tv.dialogs.TvConnectSettingsDialog
 import com.music.bitchord.ui.tv.dialogs.TvEqualizerDialog
 import com.music.bitchord.ui.tv.dialogs.TvLyricsSourcesDialog
 import com.music.bitchord.ui.tv.dialogs.TvRefreshRateDialog
@@ -84,6 +86,8 @@ private enum class SettingsSheet {
     Theme,
     RefreshRate,
     Equalizer,
+    Connect,
+    GuestWeb,
     Scrobbling,
     LyricsSources,
     Update,
@@ -118,6 +122,9 @@ fun TvSettingsScreen(
     val karaokeFeature by AppSettings.karaokeFeature.collectAsStateWithLifecycle()
     val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
     val karaokeServerToken by TvSettings.karaokeServerToken.collectAsStateWithLifecycle()
+    val karaokePreloadCount by TvSettings.karaokePreloadCount.collectAsStateWithLifecycle()
+    val karaokeAlwaysWait by TvSettings.karaokeAlwaysWait.collectAsStateWithLifecycle()
+    val stemPlaybackActive by RemoteKaraokeClient.stemPlaybackActive.collectAsStateWithLifecycle()
     val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
     val crossfade by AppSettings.crossfadeSeconds.collectAsStateWithLifecycle()
     val autoplay by AppSettings.autoplay.collectAsStateWithLifecycle()
@@ -152,6 +159,15 @@ fun TvSettingsScreen(
     var blurb by remember { mutableStateOf(DefaultBlurb) }
     var sheet by remember { mutableStateOf<SettingsSheet?>(null) }
     val update by AppUpdateChecker.available.collectAsStateWithLifecycle()
+    val connectEnabled by LanConnect.enabled.collectAsStateWithLifecycle()
+    val connectPeers by LanConnect.peers.collectAsStateWithLifecycle()
+    val connectPaired by LanConnect.paired.collectAsStateWithLifecycle()
+    val connectSpeakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+    val connectName by LanConnect.name.collectAsStateWithLifecycle()
+    val guestWebEnabled by TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
+    val guestWebUrl by TvSettings.guestWebUrl.collectAsStateWithLifecycle()
+    val guestConnected by com.music.bitchord.ui.tv.guest.TvGuestBridge.connected.collectAsStateWithLifecycle()
+    val guestCount by com.music.bitchord.ui.tv.guest.TvGuestBridge.guestCount.collectAsStateWithLifecycle()
 
     Row(
         modifier = modifier
@@ -210,9 +226,15 @@ fun TvSettingsScreen(
                             if (automix) "Downloading ${(models.fraction * 100).toInt()}%" else onOff(false)
                         AutomixModels.State.Failed ->
                             if (automix) "Download failed" else onOff(false)
-                        else -> onOff(automix)
+                        else -> if (automix && stemPlaybackActive) "Paused (Karaoke)" else onOff(automix)
                     },
-                    onFocused = { blurb = "Blends one song into the next, matched to their tempo." },
+                    onFocused = {
+                        blurb = if (automix && stemPlaybackActive) {
+                            "Paused automatically while Karaoke or a stem track is playing. Resumes on regular songs."
+                        } else {
+                            "Blends one song into the next, matched to their tempo. Automatically pauses during Karaoke."
+                        }
+                    },
                     onClick = {
                         val enable = !automix
                         if (enable) {
@@ -264,6 +286,44 @@ fun TvSettingsScreen(
                     },
                     onClick = { sheet = SettingsSheet.KaraokeServerToken },
                 )
+            }
+            if (hasRemoteKaraoke) {
+                item(key = "karaoke_preload_count", contentType = "row") {
+                    TvListRow(
+                        title = "Preload Upcoming Songs",
+                        value = when (karaokePreloadCount) {
+                            0 -> "Off"
+                            1 -> "1 song"
+                            else -> "$karaokePreloadCount songs"
+                        },
+                        onFocused = {
+                            blurb = "Pre-separates upcoming queued tracks on your Karaoke server for instant Next switching."
+                        },
+                        onClick = {
+                            TvSettings.setKaraokePreloadCount(
+                                when (karaokePreloadCount) {
+                                    0 -> 1
+                                    1 -> 2
+                                    2 -> 3
+                                    3 -> 5
+                                    else -> 0
+                                },
+                            )
+                        },
+                    )
+                }
+                item(key = "karaoke_always_wait", contentType = "row") {
+                    TvListRow(
+                        title = "Always Wait for Karaoke",
+                        value = onOff(karaokeAlwaysWait),
+                        onFocused = {
+                            blurb = "Holds playback until the Karaoke track is ready instead of starting the normal vocal mix first."
+                        },
+                        onClick = {
+                            TvSettings.setKaraokeAlwaysWait(!karaokeAlwaysWait)
+                        },
+                    )
+                }
             }
             item(key = "karaoke_server_test", contentType = "row") {
                 TvListRow(
@@ -507,6 +567,38 @@ fun TvSettingsScreen(
             }
 
             item(key = "hdr_connections", contentType = "header") { TvListHeader("Connections") }
+            item(key = "bitchord_connect", contentType = "row") {
+                val activeSpeakerName = connectSpeakerPeer?.let { id ->
+                    connectPeers.firstOrNull { it.id == id }?.name
+                        ?: connectPaired.firstOrNull { it.id == id }?.name
+                }
+                TvListRow(
+                    title = "BitChord Connect",
+                    value = when {
+                        !connectEnabled -> "Off"
+                        activeSpeakerName != null -> "Playing on $activeSpeakerName"
+                        connectPeers.isNotEmpty() -> "Connected (${connectPeers.size})"
+                        connectPaired.isNotEmpty() -> "${connectPaired.size} Paired"
+                        else -> "Ready · $connectName"
+                    },
+                    onFocused = { blurb = "Find and pair with BitChord on your phone over the same Wi-Fi, hotspot, or USB tether." },
+                    onClick = { sheet = SettingsSheet.Connect },
+                )
+            }
+            item(key = "guest_karaoke_web", contentType = "row") {
+                TvListRow(
+                    title = "Guest Karaoke Web",
+                    value = when {
+                        !guestWebEnabled -> "Off"
+                        guestConnected && guestCount > 0 -> "Connected ($guestCount)"
+                        guestConnected -> "Ready"
+                        guestWebUrl.isBlank() && com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeServerUrl).isBlank() -> "Find Server"
+                        else -> "Connecting…"
+                    },
+                    onFocused = { blurb = "Let guests scan a QR code to search, preview lyrics and audio, and add songs from their phone." },
+                    onClick = { sheet = SettingsSheet.GuestWeb },
+                )
+            }
             item(key = "scrobbling", contentType = "row") {
                 TvListRow(
                     title = "Scrobbling",
@@ -548,6 +640,8 @@ fun TvSettingsScreen(
         SettingsSheet.Theme -> TvThemeDialog(onDismiss = { sheet = null })
         SettingsSheet.RefreshRate -> TvRefreshRateDialog(onDismiss = { sheet = null })
         SettingsSheet.Equalizer -> TvEqualizerDialog(onDismiss = { sheet = null })
+        SettingsSheet.Connect -> TvConnectSettingsDialog(onDismiss = { sheet = null })
+        SettingsSheet.GuestWeb -> com.music.bitchord.ui.tv.dialogs.TvGuestWebSettingsDialog(onDismiss = { sheet = null })
         SettingsSheet.Scrobbling -> TvScrobbleDialog(onDismiss = { sheet = null })
         SettingsSheet.LyricsSources -> TvLyricsSourcesDialog(onDismiss = { sheet = null })
         SettingsSheet.Update -> update?.let { TvUpdateDialog(update = it, onDismiss = { sheet = null }) }
