@@ -1,0 +1,23 @@
+services:
+  bitchord-karaoke-web:
+    build: .
+    container_name: bitchord-karaoke-web
+    ports:
+      - "${PORT:-8766}:${PORT:-8766}"
+    environment:
+      - PORT=${PORT:-8766}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - KARAOKE_SERVER_URL=${KARAOKE_SERVER_URL:-http://bitchord-karaoke-server:8765}
+      - KARAOKE_API_TOKEN=${KARAOKE_API_TOKEN:-}
+      - DATA_DIR=/app/data
+    volumes:
+      - guest-data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+volumes:
+  guest-data:
