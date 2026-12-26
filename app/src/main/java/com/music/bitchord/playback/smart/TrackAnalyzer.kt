@@ -107,7 +107,9 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
      * the work already running instead of only the work not yet queued.
      */
     private val stopped: Boolean
-        get() = ListenTogether.state.value.inParty || AppSettings.karaokeEnabled.value
+        get() = ListenTogether.state.value.inParty ||
+            AppSettings.karaokeEnabled.value ||
+            com.music.bitchord.playback.karaoke.RemoteKaraokeClient.stemPlaybackActive.value
 
     /** The last thermal status the system reported; see [overheated]. */
     @Volatile private var thermalStatus = 0

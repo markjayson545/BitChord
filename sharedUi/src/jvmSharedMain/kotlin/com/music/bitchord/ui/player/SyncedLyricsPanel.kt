@@ -20,6 +20,8 @@ fun SyncedLyricsPanel(
     onSeekToLine: (Long) -> Unit,
     /** See [LyricsPanel]'s own: the sung line held mid-panel, not at its top. */
     centerFocus: Boolean = false,
+    /** Disables per-row RenderEffect blur (e.g. while TV motion artwork is active). */
+    suppressBlur: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     LyricsPanel(
@@ -33,6 +35,7 @@ fun SyncedLyricsPanel(
         onRevealControls = {},
         onHideControls = {},
         centerFocus = centerFocus,
+        suppressBlur = suppressBlur,
         modifier = modifier,
     )
 }

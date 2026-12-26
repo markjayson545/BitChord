@@ -46,7 +46,13 @@ RUN if [ "$ENABLE_CUDA" = "1" ]; then \
         pip install --no-cache-dir "onnxruntime>=1.19,<2.0"; \
     fi
 
-ENV RESOLVE_TRACK_TITLES=1
+RUN if [ "$ENABLE_CUDA" = "1" ]; then \
+        pip install --no-cache-dir "onnx>=1.16,<2.0"; \
+    fi
+
+ENV RESOLVE_TRACK_TITLES=1 \
+    KARAOKE_PRECISION=fp32 \
+    ORT_THREADS=6
 
 COPY cache.py separator.py app.py ./
 

@@ -838,7 +838,11 @@ class PlaybackService : MediaLibraryService() {
     private var remoteKaraokeTargetId: String? = null
     private var remoteKaraokePreprocessJob: Job? = null
     private var remoteKaraokePreprocessId: String? = null
+    private var remoteKaraokePreloadSignature: String? = null
     private var remoteKaraokeSwapInFlight: Boolean = false
+    private var remoteKaraokeHoldTrackId: String? = null
+    private var remoteKaraokeHoldResumeOnReady: Boolean = false
+    private var remoteKaraokePendingInternalPauses: Int = 0
     private var karaokeVocalGlideJob: Job? = null
     private val remoteKaraokeOriginals = ConcurrentHashMap<String, MediaItem>()
     private var loudnessRetryJob: Job? = null
@@ -884,6 +888,72 @@ class PlaybackService : MediaLibraryService() {
         RemoteKaraokeClient.isKaraokeStreamUri(uri)
 
     /**
+     * Publishes whether Karaoke or a 4-channel dual-stem stream is active so Automix
+     * pauses cleanly during Karaoke/stem playback and resumes automatically on regular
+     * non-stem songs (matching Apple Music's behavior).
+     */
+    private fun holdPlaybackForKaraoke(exoPlayer: ExoPlayer, videoId: String) {
+        val wantsPlay = exoPlayer.playWhenReady ||
+            exoPlayer.isPlaying ||
+            !manuallyPaused ||
+            (remoteKaraokeHoldTrackId == videoId && remoteKaraokeHoldResumeOnReady)
+        remoteKaraokeHoldTrackId = videoId
+        remoteKaraokeHoldResumeOnReady = wantsPlay
+        if (exoPlayer.playWhenReady) {
+            // Media3's ListenerSet defers onPlayWhenReadyChanged(false) when pause() is called
+            // inside another listener callback, so track pending internal pauses with a counter.
+            remoteKaraokePendingInternalPauses++
+            exoPlayer.pause()
+        }
+    }
+
+    private fun releaseKaraokeHold(exoPlayer: ExoPlayer?, resumeIfWanted: Boolean) {
+        val resume = resumeIfWanted && remoteKaraokeHoldResumeOnReady
+        remoteKaraokeHoldTrackId = null
+        remoteKaraokeHoldResumeOnReady = false
+        if (resume && exoPlayer != null) {
+            exoPlayer.playWhenReady = true
+            exoPlayer.play()
+        }
+    }
+
+    private fun shouldDeferPlayForKaraoke(): Boolean {
+        if (!AppSettings.karaokeEnabled.value ||
+            !RemoteKaraokeClient.isConfigured ||
+            !RemoteKaraokeClient.alwaysWaitForKaraoke.value ||
+            AppSettings.karaokeStatus.value == KaraokeStatus.Failed
+        ) {
+            return false
+        }
+        val exoPlayer = player ?: return false
+        val item = exoPlayer.currentMediaItem ?: return false
+        val mediaId = item.mediaId
+        val uri = item.localConfiguration?.uri
+        if (mediaId.isBlank() || isRemoteKaraokeUri(uri)) {
+            return false
+        }
+        remoteKaraokeHoldTrackId = mediaId
+        remoteKaraokeHoldResumeOnReady = true
+        if (remoteKaraokeTargetId != mediaId || remoteKaraokeJob?.isActive != true) {
+            syncKaraoke()
+        }
+        return true
+    }
+
+    private fun updateStemPlaybackActive(exoPlayer: ExoPlayer? = player) {
+        val currentUri = exoPlayer?.currentMediaItem?.localConfiguration?.uri
+        val stemActive = AppSettings.karaokeEnabled.value ||
+            remoteKaraokeSwapInFlight ||
+            isRemoteKaraokeUri(currentUri) ||
+            activeDualStemMix().active ||
+            activeKaraoke().enabled
+        RemoteKaraokeClient.setStemPlaybackActive(stemActive)
+        if (stemActive) {
+            crossfade?.abortForMixingHeld()
+        }
+    }
+
+    /**
      * Points Karaoke at the session player's track. Only the session player's deck cuts:
      * under Karaoke nothing is mixed, so the spare never plays.
      *
@@ -926,6 +996,7 @@ class PlaybackService : MediaLibraryService() {
                 remoteKaraokePreprocessJob?.cancel()
                 remoteKaraokePreprocessJob = null
                 remoteKaraokePreprocessId = null
+                remoteKaraokePreloadSignature = null
                 RemoteKaraokeClient.clearTransientState()
                 if (isRemoteKaraokeUri(currentUri)) {
                     // Seamless fast path: keep 4-ch stream playing and glide vocals back to 1.0.
@@ -944,11 +1015,14 @@ class PlaybackService : MediaLibraryService() {
                     activeDual.active = false
                 }
                 restoreInactiveRemoteKaraokeItems(exoPlayer)
+                releaseKaraokeHold(exoPlayer, resumeIfWanted = (remoteKaraokeHoldTrackId == videoId))
                 AppSettings.karaokeStatus.value = KaraokeStatus.Off
+                updateStemPlaybackActive(exoPlayer)
                 return
             }
 
             // Karaoke is ON in remote dual-stem mode.
+            updateStemPlaybackActive(exoPlayer)
             if (currentItem == null || videoId.isNullOrBlank()) {
                 AppSettings.karaokeStatus.value = KaraokeStatus.Preparing
                 return
@@ -957,6 +1031,7 @@ class PlaybackService : MediaLibraryService() {
             // Already playing the 4-channel karaoke stream for this track: update gain only
             // (do not interrupt an active entry glide right after dual-player adoption).
             if (isRemoteKaraokeUri(currentUri) && RemoteKaraokeClient.videoIdFromKaraokeUri(currentUri) == videoId) {
+                releaseKaraokeHold(exoPlayer, resumeIfWanted = (remoteKaraokeHoldTrackId == videoId))
                 activeDual.active = true
                 if (karaokeVocalGlideJob?.isActive != true) {
                     activeDual.vocalGain = vocalLevel
@@ -968,6 +1043,9 @@ class PlaybackService : MediaLibraryService() {
 
             // Already preparing or crossfading this exact track: do not restart on slider changes.
             if (remoteKaraokeTargetId == videoId && remoteKaraokeJob?.isActive == true) {
+                if (RemoteKaraokeClient.alwaysWaitForKaraoke.value) {
+                    holdPlaybackForKaraoke(exoPlayer, videoId)
+                }
                 return
             }
 
@@ -977,15 +1055,33 @@ class PlaybackService : MediaLibraryService() {
             activeDual.vocalGain = vocalLevel
             remoteKaraokeTargetId = videoId
             val originalUri = currentUri ?: run {
+                releaseKaraokeHold(exoPlayer, resumeIfWanted = (remoteKaraokeHoldTrackId == videoId))
                 AppSettings.karaokeStatus.value = KaraokeStatus.Failed
                 return
+            }
+            // When Always Wait for Karaoke is enabled, pause normal stereo playback before
+            // computing targetStartMs so Karaoke starts cleanly from the exact position (e.g. 0:00).
+            if (RemoteKaraokeClient.alwaysWaitForKaraoke.value) {
+                holdPlaybackForKaraoke(exoPlayer, videoId)
+            } else {
+                releaseKaraokeHold(exoPlayer, resumeIfWanted = false)
             }
             val rawPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             val durMs = exoPlayer.duration
             val segLenMs = REMOTE_KARAOKE_HLS_SEG_MS
+            // Adapt HLS boundary lookahead to server speed (GPU switches faster without waiting for next 6s chunk).
+            val avgSegMs = RemoteKaraokeClient.lastServerAvgSegMs.value
+            val jumpThresholdMs = when {
+                avgSegMs != null && avgSegMs < 400f -> 5_000L
+                avgSegMs != null && avgSegMs < 900f -> 4_200L
+                else -> 2_500L
+            }
+            if (avgSegMs == null) {
+                scope.launch(Dispatchers.IO) { RemoteKaraokeClient.refreshServerMetrics() }
+            }
             val targetStartMs = if (exoPlayer.isPlaying) {
                 val offsetInSeg = rawPosMs % segLenMs
-                if (offsetInSeg >= 2_500L) {
+                if (offsetInSeg >= jumpThresholdMs) {
                     val nextSeg = ((rawPosMs / segLenMs) + 1L) * segLenMs
                     if (durMs > 0L && nextSeg >= durMs - 1_000L) rawPosMs else nextSeg
                 } else {
@@ -1019,6 +1115,9 @@ class PlaybackService : MediaLibraryService() {
                     }
                     when (result) {
                         is RemoteKaraokeClient.PrepareResult.Ready -> {
+                            val resumeAfterHold = remoteKaraokeHoldTrackId == videoId && remoteKaraokeHoldResumeOnReady
+                            remoteKaraokeHoldTrackId = null
+                            remoteKaraokeHoldResumeOnReady = false
                             smoothSwapToRemoteKaraoke(
                                 videoId = videoId,
                                 livePlayer = livePlayer,
@@ -1026,10 +1125,12 @@ class PlaybackService : MediaLibraryService() {
                                 liveItem = liveItem,
                                 result = result,
                                 targetStartMs = targetStartMs,
+                                forceResumePlayback = resumeAfterHold,
                             )
                         }
                         is RemoteKaraokeClient.PrepareResult.Failed -> {
                             Log.w("BitChord", "Remote karaoke failed for $videoId: ${result.reason}")
+                            releaseKaraokeHold(livePlayer, resumeIfWanted = (remoteKaraokeHoldTrackId == videoId))
                             AppSettings.karaokeStatus.value = KaraokeStatus.Failed
                             Toast.makeText(
                                 this@PlaybackService,
@@ -1045,6 +1146,7 @@ class PlaybackService : MediaLibraryService() {
 
         // Remote-only mode (TV): never fall back to local on-device ONNX/FFT Karaoke.
         if (RemoteKaraokeClient.remoteOnly) {
+            releaseKaraokeHold(exoPlayer, resumeIfWanted = true)
             karaokeVocalGlideJob?.cancel()
             karaokeVocalGlideJob = null
             remoteKaraokeJob?.cancel()
@@ -1053,6 +1155,7 @@ class PlaybackService : MediaLibraryService() {
             remoteKaraokePreprocessJob?.cancel()
             remoteKaraokePreprocessJob = null
             remoteKaraokePreprocessId = null
+            remoteKaraokePreloadSignature = null
             active.enabled = false
             active.setSources(null, null)
             spare.enabled = false
@@ -1064,10 +1167,12 @@ class PlaybackService : MediaLibraryService() {
             karaokeMasks.stop()
             if (on) AppSettings.karaokeEnabled.value = false
             AppSettings.karaokeStatus.value = KaraokeStatus.Off
+            updateStemPlaybackActive(exoPlayer)
             return
         }
 
         // Local on-device Karaoke path (phones).
+        releaseKaraokeHold(exoPlayer, resumeIfWanted = true)
         karaokeVocalGlideJob?.cancel()
         karaokeVocalGlideJob = null
         remoteKaraokeJob?.cancel()
@@ -1076,6 +1181,7 @@ class PlaybackService : MediaLibraryService() {
         remoteKaraokePreprocessJob?.cancel()
         remoteKaraokePreprocessJob = null
         remoteKaraokePreprocessId = null
+        remoteKaraokePreloadSignature = null
         activeDual.active = false
         spareDual.active = false
         spare.enabled = false
@@ -1086,6 +1192,7 @@ class PlaybackService : MediaLibraryService() {
             karaokeTrack = null
             karaokeSilentTicks = 0
             karaokeMasks.stop()
+            updateStemPlaybackActive(exoPlayer)
             return
         }
         val item = exoPlayer.currentMediaItem
@@ -1099,6 +1206,7 @@ class PlaybackService : MediaLibraryService() {
         karaokeTrack = current
         karaokeMasks.onPlaybackPaused(!exoPlayer.isPlaying)
         active.setSources(current, upcoming)
+        updateStemPlaybackActive(exoPlayer)
     }
 
     /** Smoothly interpolates [DualStemMixProcessor.vocalGain] with cosine ease-in-out. */
@@ -1137,6 +1245,7 @@ class PlaybackService : MediaLibraryService() {
         liveItem: MediaItem,
         result: RemoteKaraokeClient.PrepareResult.Ready,
         targetStartMs: Long,
+        forceResumePlayback: Boolean = false,
     ) {
         if (!isRemoteKaraokeUri(liveItem.localConfiguration?.uri)) {
             remoteKaraokeOriginals[videoId] = liveItem
@@ -1178,7 +1287,7 @@ class PlaybackService : MediaLibraryService() {
                 return
             }
             val resumePos = fallbackPlayer.currentPosition.coerceAtLeast(0L)
-            val wasPlaying = fallbackPlayer.playWhenReady
+            val wasPlaying = fallbackPlayer.playWhenReady || forceResumePlayback
             val targetDual = activeDualStemMix()
             targetDual.active = true
             targetDual.vocalGain = AppSettings.karaokeMix.value.vocals.coerceIn(0f, 1f)
@@ -1190,8 +1299,12 @@ class PlaybackService : MediaLibraryService() {
             fallbackPlayer.replaceMediaItem(fallbackIdx, karaokeItem)
             fallbackPlayer.seekTo(fallbackIdx, resumePos)
             fallbackPlayer.prepare()
-            if (wasPlaying) fallbackPlayer.play()
+            if (wasPlaying) {
+                fallbackPlayer.playWhenReady = true
+                fallbackPlayer.play()
+            }
             AppSettings.karaokeStatus.value = KaraokeStatus.Singing
+            updateStemPlaybackActive(fallbackPlayer)
             scheduleNextTrackKaraokePreprocess()
         }
 
@@ -1402,6 +1515,7 @@ class PlaybackService : MediaLibraryService() {
             }
             adoptPlayerForVersionSwap(outgoing = livePlayer, incoming = standbyPlayer)
             AppSettings.karaokeStatus.value = KaraokeStatus.Singing
+            updateStemPlaybackActive(standbyPlayer)
             scheduleNextTrackKaraokePreprocess()
         } finally {
             if (!committed) {
@@ -1418,108 +1532,148 @@ class PlaybackService : MediaLibraryService() {
             loudnessA.setBlendTrim(1f)
             loudnessB.setBlendTrim(1f)
             remoteKaraokeSwapInFlight = false
+            updateStemPlaybackActive(player)
         }
     }
 
+    private data class UpcomingPreloadTarget(
+        val index: Int,
+        val videoId: String,
+        val originalUri: Uri,
+        val title: String?,
+        val artist: String?,
+        val alreadySwapped: Boolean,
+    )
+
+    private fun collectUpcomingPreloadTargets(exoPlayer: ExoPlayer, limit: Int): List<UpcomingPreloadTarget> {
+        if (limit <= 0) return emptyList()
+        val timeline = exoPlayer.currentTimeline
+        val currentIdx = exoPlayer.currentMediaItemIndex
+        val currentId = exoPlayer.currentMediaItem?.mediaId
+        if (timeline.isEmpty || currentIdx == C.INDEX_UNSET || currentIdx !in 0 until exoPlayer.mediaItemCount) {
+            return emptyList()
+        }
+        val targets = ArrayList<UpcomingPreloadTarget>(limit)
+        val seenIndices = HashSet<Int>(limit + 1).apply { add(currentIdx) }
+        val seenIds = HashSet<String>(limit + 1).apply { if (!currentId.isNullOrBlank()) add(currentId) }
+        var cursor = currentIdx
+        repeat(limit) {
+            val nextIdx = timeline.getNextWindowIndex(cursor, exoPlayer.repeatMode, exoPlayer.shuffleModeEnabled)
+            if (nextIdx == C.INDEX_UNSET || nextIdx !in 0 until exoPlayer.mediaItemCount || !seenIndices.add(nextIdx)) {
+                return@repeat
+            }
+            cursor = nextIdx
+            val item = exoPlayer.getMediaItemAt(nextIdx)
+            val vid = item.mediaId
+            val uri = item.localConfiguration?.uri ?: return@repeat
+            if (vid.isBlank() || !seenIds.add(vid)) return@repeat
+            val swapped = isRemoteKaraokeUri(uri) && RemoteKaraokeClient.videoIdFromKaraokeUri(uri) == vid
+            targets += UpcomingPreloadTarget(
+                index = nextIdx,
+                videoId = vid,
+                originalUri = uri,
+                title = item.mediaMetadata.title?.toString(),
+                artist = item.mediaMetadata.artist?.toString(),
+                alreadySwapped = swapped,
+            )
+        }
+        return targets
+    }
+
     /**
-     * Pre-processes the next queued song on the Karaoke Docker server in background priority
-     * mode once the current song is playing Karaoke, then swaps that upcoming queue slot to
-     * `bitchord://karaoke?v=...` so transitions between songs are instantaneous and continuous.
+     * Multi-song preload pipeline for Karaoke mode:
+     * 1. Immediately HEAD-checks all upcoming slots up to [RemoteKaraokeClient.preloadCount]
+     *    and swaps already-cached tracks straight to `bitchord://karaoke?v=...`.
+     * 2. After a short debounce, sequentially separates uncached upcoming tracks in queue order
+     *    using background priority so switching songs / hitting Next is instantaneous.
      */
     private fun scheduleNextTrackKaraokePreprocess() {
-        if (!RemoteKaraokeClient.isConfigured || !AppSettings.karaokeEnabled.value) {
+        val count = RemoteKaraokeClient.preloadCount.value
+        if (!RemoteKaraokeClient.isConfigured || !AppSettings.karaokeEnabled.value || count <= 0) {
+            val prevId = remoteKaraokePreprocessId
             remoteKaraokePreprocessJob?.cancel()
             remoteKaraokePreprocessJob = null
             remoteKaraokePreprocessId = null
+            remoteKaraokePreloadSignature = null
+            if (!prevId.isNullOrBlank()) {
+                scope.launch(Dispatchers.IO) { RemoteKaraokeClient.cancelPreload(prevId) }
+            }
             return
         }
         val exoPlayer = player ?: return
         val currentItem = exoPlayer.currentMediaItem ?: return
-        val nextIdx = exoPlayer.nextMediaItemIndex
-        if (nextIdx == C.INDEX_UNSET || nextIdx !in 0 until exoPlayer.mediaItemCount) {
+        val currentVideoId = currentItem.mediaId
+        val currentUri = currentItem.localConfiguration?.uri
+        val currentIsLiveHls = currentUri?.path?.startsWith("/v1/hls/") == true
+
+        val targets = collectUpcomingPreloadTargets(exoPlayer, count)
+        if (targets.isEmpty()) {
+            val prevId = remoteKaraokePreprocessId
             remoteKaraokePreprocessJob?.cancel()
             remoteKaraokePreprocessJob = null
             remoteKaraokePreprocessId = null
-            return
-        }
-        val nextItem = exoPlayer.getMediaItemAt(nextIdx)
-        val nextVideoId = nextItem.mediaId
-        if (nextVideoId.isBlank() || nextVideoId == currentItem.mediaId) {
-            remoteKaraokePreprocessJob?.cancel()
-            remoteKaraokePreprocessJob = null
-            remoteKaraokePreprocessId = null
-            return
-        }
-        val nextUri = nextItem.localConfiguration?.uri
-        if (isRemoteKaraokeUri(nextUri) && RemoteKaraokeClient.videoIdFromKaraokeUri(nextUri) == nextVideoId) {
-            if (remoteKaraokePreprocessId != nextVideoId) {
-                remoteKaraokePreprocessJob?.cancel()
-                remoteKaraokePreprocessJob = null
-                remoteKaraokePreprocessId = null
+            remoteKaraokePreloadSignature = null
+            if (!prevId.isNullOrBlank()) {
+                scope.launch(Dispatchers.IO) { RemoteKaraokeClient.cancelPreload(prevId) }
             }
             return
         }
-        if (remoteKaraokePreprocessId == nextVideoId && remoteKaraokePreprocessJob?.isActive == true) {
+
+        val upcomingIds = targets.map { it.videoId }
+        val signature = "$currentVideoId|$count|${upcomingIds.joinToString(",")}"
+        val pendingTargets = targets.filter { !it.alreadySwapped }
+        if (pendingTargets.isEmpty()) {
+            remoteKaraokePreloadSignature = signature
+            remoteKaraokePreprocessId = null
+            return
+        }
+        if (remoteKaraokePreloadSignature == signature && remoteKaraokePreprocessJob?.isActive == true) {
             return
         }
 
-        val currentVideoId = currentItem.mediaId
-        val nextTitle = nextItem.mediaMetadata.title?.toString()
-        val nextArtist = nextItem.mediaMetadata.artist?.toString()
-        val nextOriginalUri = nextUri ?: return
+        val prevInFlight = remoteKaraokePreprocessId
         remoteKaraokePreprocessJob?.cancel()
-        remoteKaraokePreprocessId = nextVideoId
-        remoteKaraokePreprocessJob = scope.launch(Dispatchers.IO) {
-            // Debounce rapid skipping so we only pre-process what is actually queued next.
-            delay(3_000L)
-            // Wait politely until the currently playing track finishes separating on the server.
-            RemoteKaraokeClient.waitUntilTrackCached(currentVideoId, maxWaitMs = 90_000L)
-            val ready = RemoteKaraokeClient.preprocessTrack(
-                videoId = nextVideoId,
-                openAudioStream = {
-                    AudioCache.openUploadSource(this@PlaybackService, nextOriginalUri, nextVideoId)
-                },
-                trackTitle = nextTitle,
-                trackArtist = nextArtist,
-            )
-            if (!ready) return@launch
+        remoteKaraokePreloadSignature = signature
+        remoteKaraokePreprocessId = null
+        if (!prevInFlight.isNullOrBlank() && prevInFlight !in upcomingIds) {
+            scope.launch(Dispatchers.IO) { RemoteKaraokeClient.cancelPreload(prevInFlight) }
+        }
+
+        suspend fun swapSlotToKaraoke(target: UpcomingPreloadTarget) {
             withContext(Dispatchers.Main) {
                 if (!AppSettings.karaokeEnabled.value ||
                     !RemoteKaraokeClient.isConfigured ||
-                    remoteKaraokePreprocessId != nextVideoId
+                    remoteKaraokePreloadSignature != signature
                 ) {
                     return@withContext
                 }
                 val livePlayer = player ?: return@withContext
-                val liveNextIdx = livePlayer.nextMediaItemIndex
-                if (liveNextIdx == C.INDEX_UNSET ||
-                    liveNextIdx !in 0 until livePlayer.mediaItemCount ||
-                    liveNextIdx == livePlayer.currentMediaItemIndex
-                ) {
-                    return@withContext
+                val slotIdx = when {
+                    target.index in 0 until livePlayer.mediaItemCount &&
+                        livePlayer.getMediaItemAt(target.index).mediaId == target.videoId -> target.index
+                    else -> (0 until livePlayer.mediaItemCount).firstOrNull { i ->
+                        i != livePlayer.currentMediaItemIndex && livePlayer.getMediaItemAt(i).mediaId == target.videoId
+                    } ?: return@withContext
                 }
-                val liveNextItem = livePlayer.getMediaItemAt(liveNextIdx)
-                if (liveNextItem.mediaId != nextVideoId ||
-                    isRemoteKaraokeUri(liveNextItem.localConfiguration?.uri)
-                ) {
-                    return@withContext
-                }
-                remoteKaraokeOriginals[nextVideoId] = liveNextItem
+                if (slotIdx == livePlayer.currentMediaItemIndex) return@withContext
+                val liveItem = livePlayer.getMediaItemAt(slotIdx)
+                if (isRemoteKaraokeUri(liveItem.localConfiguration?.uri)) return@withContext
+                remoteKaraokeOriginals[target.videoId] = liveItem
                 val karaokeUri = Uri.Builder()
                     .scheme("bitchord")
                     .authority("karaoke")
-                    .appendQueryParameter("v", nextVideoId)
+                    .appendQueryParameter("v", target.videoId)
                     .apply {
-                        liveNextItem.mediaMetadata.title?.toString()?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("t", it) }
-                        liveNextItem.mediaMetadata.artist?.toString()?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("a", it) }
+                        liveItem.mediaMetadata.title?.toString()?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("t", it) }
+                        liveItem.mediaMetadata.artist?.toString()?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("a", it) }
                     }
                     .build()
-                val karaokeNextItem = liveNextItem.buildUpon()
+                val karaokeItem = liveItem.buildUpon()
                     .setUri(karaokeUri)
                     .setMimeType(null)
                     .build()
-                Log.i("BitChord", "Pre-swapped next queued track $nextVideoId to 4-ch karaoke cache")
-                livePlayer.replaceMediaItem(liveNextIdx, karaokeNextItem)
+                Log.i("BitChord", "Pre-swapped upcoming track ${target.videoId} (slot $slotIdx) to 4-ch karaoke cache")
+                livePlayer.replaceMediaItem(slotIdx, karaokeItem)
 
                 if (remoteKaraokeOriginals.size > 64) {
                     val activeIds = (0 until livePlayer.mediaItemCount)
@@ -1528,6 +1682,41 @@ class PlaybackService : MediaLibraryService() {
                     remoteKaraokeOriginals.keys.removeAll { it !in activeIds }
                 }
             }
+        }
+
+        remoteKaraokePreprocessJob = scope.launch(Dispatchers.IO) {
+            // Phase 1: Instant cache-hit sweep across all upcoming slots (zero wait).
+            val needsSeparation = ArrayList<UpcomingPreloadTarget>(pendingTargets.size)
+            for (target in pendingTargets) {
+                if (RemoteKaraokeClient.isCached(target.videoId)) {
+                    swapSlotToKaraoke(target)
+                } else {
+                    needsSeparation += target
+                }
+            }
+            if (needsSeparation.isEmpty()) return@launch
+
+            // Phase 2: Short debounce, then ordered background separation 1 -> 2 -> ... -> N.
+            delay(1_500L)
+            if (currentIsLiveHls && currentVideoId.isNotBlank()) {
+                RemoteKaraokeClient.waitUntilTrackCached(currentVideoId, maxWaitMs = 90_000L)
+            }
+            for (target in needsSeparation) {
+                remoteKaraokePreprocessId = target.videoId
+                val ready = RemoteKaraokeClient.preprocessTrack(
+                    videoId = target.videoId,
+                    openAudioStream = {
+                        AudioCache.openUploadSource(this@PlaybackService, target.originalUri, target.videoId)
+                    },
+                    trackTitle = target.title,
+                    trackArtist = target.artist,
+                    keepVideoIds = upcomingIds,
+                )
+                if (ready) {
+                    swapSlotToKaraoke(target)
+                }
+            }
+            remoteKaraokePreprocessId = null
         }
     }
 
@@ -2002,6 +2191,25 @@ class PlaybackService : MediaLibraryService() {
          * on the audio, which is what the media notification shows too.
          */
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady && remoteKaraokePendingInternalPauses > 0) {
+                remoteKaraokePendingInternalPauses--
+                return
+            }
+            val holdId = remoteKaraokeHoldTrackId
+            val currentItem = player?.currentMediaItem
+            if (holdId != null && currentItem?.mediaId == holdId) {
+                if (!playWhenReady) {
+                    remoteKaraokeHoldResumeOnReady = false
+                } else if (
+                    RemoteKaraokeClient.alwaysWaitForKaraoke.value &&
+                    AppSettings.karaokeEnabled.value &&
+                    remoteKaraokeJob?.isActive == true &&
+                    !isRemoteKaraokeUri(currentItem.localConfiguration?.uri)
+                ) {
+                    player?.let { holdPlaybackForKaraoke(it, holdId) }
+                    return
+                }
+            }
             // A pause or resume the listener asked for, or one that arrived
             // from a headset, the notification or audio focus. The queue
             // running out is not a pause: the next track is about to arrive.
@@ -2477,7 +2685,8 @@ class PlaybackService : MediaLibraryService() {
                 AppSettings.karaokeMix,
                 com.music.bitchord.playback.karaoke.KaraokeDevice.engine,
                 RemoteKaraokeClient.serverUrl,
-            ) { on, _, _, url -> on to url }.collectLatest { (on, url) ->
+                RemoteKaraokeClient.preloadCount,
+            ) { on, _, _, url, _ -> on to url }.collectLatest { (on, url) ->
                 syncKaraoke()
                 if (url.isBlank() && !RemoteKaraokeClient.remoteOnly) {
                     while (AppSettings.karaokeEnabled.value) {
@@ -2487,6 +2696,13 @@ class PlaybackService : MediaLibraryService() {
                     AppSettings.karaokeStatus.value = KaraokeStatus.Off
                 } else if (!on || url.isBlank()) {
                     AppSettings.karaokeStatus.value = KaraokeStatus.Off
+                }
+            }
+        }
+        scope.launch {
+            RemoteKaraokeClient.alwaysWaitForKaraoke.collect { wait ->
+                if (!wait && remoteKaraokeHoldTrackId != null) {
+                    releaseKaraokeHold(player, resumeIfWanted = true)
                 }
             }
         }
@@ -3204,8 +3420,13 @@ class PlaybackService : MediaLibraryService() {
         crossfade,
         onUserIntent = { invalidateQueueUndo(); partySync?.onLocalIntent() },
         onQueueUndoRouteChanged = { queueUndoRouteRevision++; invalidateQueueUndo() },
-        onManualPlaybackState = { playing -> manuallyPaused = !playing },
-        deferPlayToParty = { partySync?.shouldDeferPlay() == true },
+        onManualPlaybackState = { playing ->
+            manuallyPaused = !playing
+            if (remoteKaraokeHoldTrackId != null) {
+                remoteKaraokeHoldResumeOnReady = playing
+            }
+        },
+        deferPlayToParty = { partySync?.shouldDeferPlay() == true || shouldDeferPlayForKaraoke() },
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
         cast = speakers,
         onShuffleRequest = ::toggleShuffleFromSession,
@@ -4295,10 +4516,10 @@ class PlaybackService : MediaLibraryService() {
             val index = candidates[identity.mediaId to identity.queueEntryId]
                 ?.getOrNull(identity.occurrence) ?: return@forEach
             val item = before.items[index]
-            if (index > before.currentIndex && item.queueTier == QueueTier.CONTEXT) {
+            if (window != null && index > before.currentIndex && item.queueTier == QueueTier.CONTEXT) {
                 val canonicalIndex = item.canonicalIndex
                 val cycleId = item.contextCycleId
-                if (window == null || canonicalIndex == null || cycleId == null ||
+                if (canonicalIndex != null && cycleId != null &&
                     !window.exclude(QueueWindowEntry(canonicalIndex, cycleId))
                 ) return@forEach
             }
@@ -10438,6 +10659,11 @@ class PlaybackService : MediaLibraryService() {
         remoteKaraokePreprocessJob?.cancel()
         remoteKaraokePreprocessJob = null
         remoteKaraokePreprocessId = null
+        remoteKaraokePreloadSignature = null
+        remoteKaraokeHoldTrackId = null
+        remoteKaraokeHoldResumeOnReady = false
+        remoteKaraokePendingInternalPauses = 0
+        RemoteKaraokeClient.setStemPlaybackActive(false)
         remoteKaraokeJob?.cancel()
         remoteKaraokeJob = null
         remoteKaraokeTargetId = null

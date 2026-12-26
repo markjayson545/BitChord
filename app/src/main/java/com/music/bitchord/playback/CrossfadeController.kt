@@ -873,6 +873,9 @@ class CrossfadeController(
         expireMixPreview()
 
         if (easing != null && phase == Phase.IDLE) driveEase()
+        if (mixingHeld() && (phase == Phase.ARMING || phase == Phase.FADING)) {
+            abortForMixingHeld()
+        }
 
         when (phase) {
             Phase.IDLE -> considerAutoTransition()
@@ -905,11 +908,44 @@ class CrossfadeController(
 
     /**
      * Nothing is blended while this holds: in a party every member would start the next
-     * track at a moment of their own, and under Karaoke the cut runs on one deck only. Each
-     * side ends as a straight cut; the user's mix settings are left as they are.
+     * track at a moment of their own, and under Karaoke / 4-ch stem playback the cut runs
+     * on one deck only — just like Apple Music pauses Automix during Karaoke/stem songs
+     * and resumes automatically on regular non-stem tracks.
      */
     private fun mixingHeld(): Boolean =
-        ListenTogether.state.value.inParty || AppSettings.karaokeEnabled.value
+        ListenTogether.state.value.inParty ||
+            AppSettings.karaokeEnabled.value ||
+            com.music.bitchord.playback.karaoke.RemoteKaraokeClient.stemPlaybackActive.value ||
+            isStemItem(active())
+
+    private fun isStemItem(player: ExoPlayer): Boolean {
+        val currentUri = player.currentMediaItem?.localConfiguration?.uri
+        if (com.music.bitchord.playback.karaoke.RemoteKaraokeClient.isKaraokeStreamUri(currentUri)) {
+            return true
+        }
+        val nextIdx = player.nextMediaItemIndex
+        if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until player.mediaItemCount) {
+            val nextUri = player.getMediaItemAt(nextIdx).localConfiguration?.uri
+            if (com.music.bitchord.playback.karaoke.RemoteKaraokeClient.isKaraokeStreamUri(nextUri)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Immediately stops any armed/active Automix transition and clears its UI state. */
+    fun abortForMixingHeld() {
+        plannedTransition = null
+        releaseHold()
+        cancelAutoMixVisual()
+        AppSettings.smartTransitionWindow.value = null
+        AppSettings.smartMixInProgress.value = false
+        AppSettings.smartMixBlend.value = null
+        AppSettings.automixDetail.value = null
+        if (phase == Phase.ARMING || phase == Phase.FADING) {
+            bail()
+        }
+    }
 
     /**
      * Puts the Automix window on the seek bar for a track that is not playing.
@@ -930,7 +966,13 @@ class CrossfadeController(
         val step = if (AppSettings.mixViewOpen.value) IDLE_STEP_MS else PAUSED_MARKER_STEP_MS
         if (now - pausedMarkerAt < step) return
         pausedMarkerAt = now
-        if (versionSwapActive() || mixingHeld()) return
+        if (versionSwapActive() || mixingHeld()) {
+            if (mixingHeld()) {
+                AppSettings.smartTransitionWindow.value = null
+                AppSettings.automixDetail.value = null
+            }
+            return
+        }
         if (!player.hasNextMediaItem() || player.repeatMode == Player.REPEAT_MODE_ONE) return
         // A queue restored paused is not prepared yet, so the player has no
         // duration until play: the runtime the item was queued with stands in,

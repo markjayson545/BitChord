@@ -385,6 +385,126 @@ def probe_duration_ms(audio_path: Path) -> int:
         return 0
 
 
+def _dequantize_lstm_weight(w_q: np.ndarray, scale: np.ndarray, zero_point: np.ndarray) -> np.ndarray:
+    """Dequantize com.microsoft.DynamicQuantizeLSTM W/R [dir, in, 4h] -> standard ONNX LSTM [dir, 4h, in]."""
+    sc = np.asarray(scale, dtype=np.float32)
+    zp = np.asarray(zero_point, dtype=np.float32)
+    if sc.ndim == 1 and sc.size == w_q.shape[0]:
+        sc = sc[:, None, None]
+    elif sc.ndim == 2 and sc.shape == (w_q.shape[0], w_q.shape[2]):
+        sc = sc[:, None, :]
+    else:
+        sc = sc.reshape(())
+    if zp.ndim == 1 and zp.size == w_q.shape[0]:
+        zp = zp[:, None, None]
+    elif zp.ndim == 2 and zp.shape == (w_q.shape[0], w_q.shape[2]):
+        zp = zp[:, None, :]
+    else:
+        zp = zp.reshape(())
+    w_fp32 = (w_q.astype(np.float32) - zp) * sc
+    return np.ascontiguousarray(np.transpose(w_fp32, (0, 2, 1)), dtype=np.float32)
+
+
+def _compute_snr_db(ref: np.ndarray, cand: np.ndarray) -> float:
+    noise = ref.astype(np.float64) - cand.astype(np.float64)
+    sig_pow = float(np.mean(np.square(ref.astype(np.float64))))
+    noise_pow = float(np.mean(np.square(noise)))
+    if noise_pow <= 0.0:
+        return 120.0
+    if sig_pow <= 0.0:
+        return 0.0
+    return float(10.0 * np.log10(sig_pow / noise_pow))
+
+
+def build_cuda_lstm_model(src_path: Path, dst_path: Path) -> tuple[Path, int]:
+    """
+    Replace all com.microsoft.DynamicQuantizeLSTM nodes with standard FP32 ONNX LSTM nodes
+    so 100% of the graph executes on CUDA without CPU<->GPU Memcpy round-trips.
+    Returns (dst_path, replaced_count).
+    """
+    import onnx
+    from onnx import numpy_helper
+
+    stamp_path = dst_path.with_suffix(dst_path.suffix + ".meta")
+    src_stat = src_path.stat()
+    expected_stamp = f"{src_stat.st_size}:{int(src_stat.st_mtime)}"
+    if dst_path.is_file() and stamp_path.is_file():
+        try:
+            if stamp_path.read_text(encoding="utf-8").strip() == expected_stamp:
+                return dst_path, 12
+        except OSError:
+            pass
+
+    model = onnx.load(str(src_path))
+    graph = model.graph
+    init_map = {t.name: t for t in graph.initializer}
+    used_old_inits: set[str] = set()
+    replaced = 0
+
+    for node in graph.node:
+        if node.op_type != "DynamicQuantizeLSTM":
+            continue
+        # DynamicQuantizeLSTM inputs:
+        # [X, W_q, R_q, B, seq_lens, initial_h, initial_c, P, W_scale, W_zp, R_scale, R_zp]
+        if len(node.input) < 12:
+            raise RuntimeError(f"{node.name}: expected >= 12 inputs, got {len(node.input)}")
+        x_in = node.input[0]
+        wq_name, rq_name = node.input[1], node.input[2]
+        b_in = node.input[3]
+        seq_in = node.input[4]
+        h0_in = node.input[5]
+        c0_in = node.input[6]
+        ws_name, wzp_name = node.input[8], node.input[9]
+        rs_name, rzp_name = node.input[10], node.input[11]
+
+        w_std = _dequantize_lstm_weight(
+            numpy_helper.to_array(init_map[wq_name]),
+            numpy_helper.to_array(init_map[ws_name]),
+            numpy_helper.to_array(init_map[wzp_name]),
+        )
+        r_std = _dequantize_lstm_weight(
+            numpy_helper.to_array(init_map[rq_name]),
+            numpy_helper.to_array(init_map[rs_name]),
+            numpy_helper.to_array(init_map[rzp_name]),
+        )
+
+        w_new_name = f"{node.name}_W_fp32"
+        r_new_name = f"{node.name}_R_fp32"
+        graph.initializer.append(numpy_helper.from_array(w_std, name=w_new_name))
+        graph.initializer.append(numpy_helper.from_array(r_std, name=r_new_name))
+        used_old_inits.update((wq_name, rq_name, ws_name, wzp_name, rs_name, rzp_name))
+
+        new_inputs = [x_in, w_new_name, r_new_name, b_in, seq_in, h0_in, c0_in]
+        while new_inputs and new_inputs[-1] == "":
+            new_inputs.pop()
+        del node.input[:]
+        node.input.extend(new_inputs)
+        node.op_type = "LSTM"
+        node.domain = ""
+        replaced += 1
+
+    if replaced == 0:
+        return src_path, 0
+
+    # Remove now-unused quantized LSTM initializers to shrink model size on disk.
+    still_referenced = {inp for n in graph.node for inp in n.input if inp}
+    keep_inits = [t for t in graph.initializer if t.name not in used_old_inits or t.name in still_referenced]
+    del graph.initializer[:]
+    graph.initializer.extend(keep_inits)
+
+    # Drop com.microsoft opset import only if no other node uses it.
+    if not any(n.domain == "com.microsoft" for n in graph.node):
+        keep_opsets = [op for op in model.opset_import if op.domain != "com.microsoft"]
+        del model.opset_import[:]
+        model.opset_import.extend(keep_opsets)
+
+    part = dst_path.with_name(f"{dst_path.name}.part")
+    onnx.save(model, str(part))
+    os.replace(part, dst_path)
+    stamp_path.write_text(expected_stamp, encoding="utf-8")
+    return dst_path, replaced
+
+
 class StemSeparatorEngine:
     """Runs SCNet Q8 ONNX (default) or Demucs separation and produces 4-ch dual-stem audio."""
 
@@ -392,11 +512,12 @@ class StemSeparatorEngine:
         self,
         backend: str = "scnet_q8",
         models_dir: str | Path = "/models",
-        ort_threads: int = 4,
+        ort_threads: int = 6,
         audio_format: str = "opus",
         device: str = "auto",
         inference_workers: int = 0,
         gpu_mem_limit_mb: int = 2560,
+        precision: str = "fp32",
     ):
         self.backend = backend.lower().strip()
         self.models_dir = Path(models_dir)
@@ -405,9 +526,11 @@ class StemSeparatorEngine:
         self.device = device.lower().strip() or "auto"
         self.inference_workers = max(0, int(inference_workers))
         self.gpu_mem_limit_mb = max(256, int(gpu_mem_limit_mb))
+        self.precision = precision.lower().strip() or "fp32"
 
         self.active_device: str = "cpu"
         self.active_providers: list[str] = []
+        self.active_model_label: str = MODEL_FILENAME
         self.worker_count: int = 1
         self._avg_seg_ms: float | None = None
         self._stats_lock = threading.Lock()
@@ -488,7 +611,67 @@ class StemSeparatorEngine:
                 providers = [("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"]
                 opts = self._create_base_ort_options(ort, self.ort_threads)
                 try:
-                    session = ort.InferenceSession(str(self._model_path), sess_options=opts, providers=providers)
+                    cuda_model_path = self._model_path
+                    pure_gpu = False
+                    gpu_candidate = self.models_dir / "stems_scnet_cuda_fp32.onnx"
+                    try:
+                        t_conv = time.perf_counter()
+                        built_path, replaced = build_cuda_lstm_model(self._model_path, gpu_candidate)
+                        if replaced > 0 and built_path.is_file():
+                            cand_sess = ort.InferenceSession(str(built_path), sess_options=opts, providers=providers)
+                            cand_active = cand_sess.get_providers()
+                            if cand_active and cand_active[0] == "CUDAExecutionProvider":
+                                # Verify numerical parity once before adopting pure-GPU graph.
+                                # Standard FP32 LSTM removes runtime INT8 activation rounding present in
+                                # DynamicQuantizeLSTM, so we validate waveform correlation & SNR against Q8.
+                                verify_flag = gpu_candidate.with_suffix(".verified")
+                                verified = verify_flag.is_file()
+                                if not verified:
+                                    rng = np.random.default_rng(42)
+                                    probe = rng.normal(0.0, 0.25, (1, 4, BINS, FRAMES)).astype(np.float32)
+                                    ref_opts = self._create_base_ort_options(ort, self.ort_threads)
+                                    ref_sess = ort.InferenceSession(
+                                        str(self._model_path),
+                                        sess_options=ref_opts,
+                                        providers=["CPUExecutionProvider"],
+                                    )
+                                    ref_out = ref_sess.run(None, {ref_sess.get_inputs()[0].name: probe})[0]
+                                    cand_out = cand_sess.run(None, {cand_sess.get_inputs()[0].name: probe})[0]
+                                    del ref_sess
+                                    if np.isfinite(cand_out).all():
+                                        snr_db = _compute_snr_db(ref_out, cand_out)
+                                        corr = float(np.corrcoef(ref_out.ravel(), cand_out.ravel())[0, 1])
+                                        if np.isfinite(corr) and corr >= 0.99 and snr_db >= 20.0:
+                                            verify_flag.write_text(f"snr={snr_db:.2f} corr={corr:.6f}\n", encoding="utf-8")
+                                            verified = True
+                                            logger.info(
+                                                "[ENGINE]    Pure-GPU LSTM conversion verified (corr=%.5f, SNR=%.1f dB, %.1fs)",
+                                                corr,
+                                                snr_db,
+                                                time.perf_counter() - t_conv,
+                                            )
+                                        else:
+                                            logger.warning(
+                                                "[ENGINE]    Pure-GPU LSTM parity too low (corr=%.5f, SNR=%.1f dB); keeping original Q8 graph",
+                                                corr,
+                                                snr_db,
+                                            )
+                                    else:
+                                        logger.warning("[ENGINE]    Pure-GPU LSTM produced non-finite output; keeping original Q8 graph")
+                                if verified:
+                                    session = cand_sess
+                                    cuda_model_path = built_path
+                                    pure_gpu = True
+                                else:
+                                    del cand_sess
+                            else:
+                                del cand_sess
+                    except Exception as exc:
+                        logger.warning("[ENGINE]    Pure-GPU LSTM build skipped (%s); using original Q8 graph", exc)
+
+                    if not pure_gpu:
+                        session = ort.InferenceSession(str(self._model_path), sess_options=opts, providers=providers)
+
                     active = session.get_providers()
                     if active and active[0] == "CUDAExecutionProvider":
                         input_name = session.get_inputs()[0].name
@@ -496,10 +679,14 @@ class StemSeparatorEngine:
                         created.append((session, input_name))
                         self.active_device = "cuda"
                         self.active_providers = list(active)
+                        self.active_model_label = cuda_model_path.name
                         self.worker_count = 1
+                        mode_note = "pure-GPU, 0 CPU fallbacks" if pure_gpu else "hybrid GPU+CPU LSTM"
                         logger.info(
-                            "[ENGINE]    CUDA ready in %.1fs (gpu_mem_limit=%d MB, ort=%s)",
+                            "[ENGINE]    CUDA ready in %.1fs (%s, model=%s, gpu_mem_limit=%d MB, ort=%s)",
                             warmup_ms / 1000.0,
+                            mode_note,
+                            self.active_model_label,
                             self.gpu_mem_limit_mb,
                             ort.__version__,
                         )

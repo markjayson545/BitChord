@@ -59,6 +59,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.ui.graphics.FADE_CURVE_STOPS
 import com.music.bitchord.ui.graphics.smootherStep
@@ -660,6 +661,9 @@ internal fun AndroidCanvasArtworkPlayer(
                 masked -> visibility
                 else -> visibility * progress
             }
+            val fullyOpaque = contentMode == CanvasContentMode.CROP && !masked &&
+                bottomFade <= 0.001f && endFade <= 0.001f && opacity >= 0.999f && rendered
+            if (view.isOpaque != fullyOpaque) view.isOpaque = fullyOpaque
             if (nowPlaying) frame.setTextureOpacity(view, opacity) else view.alpha = opacity
         },
         modifier = modifier.onSizeChanged { bounds = it },
@@ -1174,17 +1178,36 @@ internal fun mimeTypeOf(url: String): String? {
 
 /** Shared by the displayed clip and the AutoMix standby; silent and no audio focus. */
 internal fun newCanvasDecoder(context: Context): ExoPlayer {
-    val player = ExoPlayer.Builder(context)
+    val builder = ExoPlayer.Builder(context)
+        .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
         .setMediaSourceFactory(
             DefaultMediaSourceFactory(CanvasCache.dataSourceFactory(OkHttpDataSource.Factory(Http.client))),
         )
-        .build()
+    if (CanvasPlaybackLimits.useCompactBuffer) {
+        builder.setLoadControl(
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    /* minBufferMs = */ 2_500,
+                    /* maxBufferMs = */ 8_000,
+                    /* bufferForPlaybackMs = */ 500,
+                    /* bufferForPlaybackAfterRebufferMs = */ 1_000,
+                )
+                .build(),
+        )
+    }
+    val player = builder.build()
     try {
         player.volume = 0f
         player.repeatMode = Player.REPEAT_MODE_ONE
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-            .apply { CanvasPlaybackLimits.maxFrameRate?.let(::setMaxVideoFrameRate) }
+            .apply {
+                CanvasPlaybackLimits.maxFrameRate?.let(::setMaxVideoFrameRate)
+                val maxW = CanvasPlaybackLimits.maxVideoWidth
+                val maxH = CanvasPlaybackLimits.maxVideoHeight
+                if (maxW != null && maxH != null) setMaxVideoSize(maxW, maxH)
+                CanvasPlaybackLimits.maxVideoBitrate?.let(::setMaxVideoBitrate)
+            }
             .build()
         return player
     } catch (e: Exception) {
@@ -1252,11 +1275,23 @@ private fun AndroidCanvasVideoContents(spec: CanvasVideoSpec, modifier: Modifier
 }
 
 /**
- * A ceiling on the frame rate canvas videos are decoded at, or null for none.
- * Left unset on the phone; the Android TV app sets it, where a looping 60 fps
- * clip behind the player costs GPU the television does not have to spare.
+ * Playback caps for decorative canvas loops. Left unset on phones; Android TV
+ * sets these so a looping background clip does not stall the compositor or
+ * decode 1080p/60fps video into a small square sleeve.
  */
 object CanvasPlaybackLimits {
     @Volatile
     var maxFrameRate: Int? = null
+
+    @Volatile
+    var maxVideoWidth: Int? = null
+
+    @Volatile
+    var maxVideoHeight: Int? = null
+
+    @Volatile
+    var maxVideoBitrate: Int? = null
+
+    @Volatile
+    var useCompactBuffer: Boolean = false
 }

@@ -309,4 +309,78 @@ class RemoteKaraokeClientTest {
         assertTrue(result is RemoteKaraokeClient.PrepareResult.Ready)
         assertTrue((result as RemoteKaraokeClient.PrepareResult.Ready).isHls)
     }
+
+    @Test
+    fun `preloadCount clamps to 0 through 5 and stemPlaybackActive toggles cleanly`() {
+        RemoteKaraokeClient.setPreloadCount(99)
+        assertEquals(5, RemoteKaraokeClient.preloadCount.value)
+        RemoteKaraokeClient.setPreloadCount(-3)
+        assertEquals(0, RemoteKaraokeClient.preloadCount.value)
+        RemoteKaraokeClient.setPreloadCount(2)
+        assertEquals(2, RemoteKaraokeClient.preloadCount.value)
+
+        RemoteKaraokeClient.setStemPlaybackActive(true)
+        assertTrue(RemoteKaraokeClient.stemPlaybackActive.value)
+        RemoteKaraokeClient.setStemPlaybackActive(false)
+        assertEquals(false, RemoteKaraokeClient.stemPlaybackActive.value)
+    }
+
+    @Test
+    fun `checkHealth parses avg_seg_ms and updates cached metric`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"status":"ok","backend":"scnet_q8","format":"opus","cached_tracks":12,"avg_seg_ms":215.5,"version":1}"""),
+        )
+        val info = RemoteKaraokeClient.checkHealth(client = client).getOrThrow()
+        assertEquals(215.5f, info.avgSegMs)
+        assertEquals(215.5f, RemoteKaraokeClient.lastServerAvgSegMs.value)
+    }
+
+    @Test
+    fun `preprocessTrack passes keep query param and cancelPreload sends DELETE`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(202)
+                .setBody("""{"videoId":"n1","status":"queued","streamUrl":"/v1/stream/n1"}"""),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"status":"ready","progress":1.0}"""),
+        )
+        val ok = RemoteKaraokeClient.preprocessTrack(
+            videoId = "n1",
+            openAudioStream = {
+                RemoteKaraokeClient.AudioUploadSource(
+                    contentLength = 2,
+                    writer = { sink -> sink.writeUtf8("ok") },
+                )
+            },
+            client = client,
+            keepVideoIds = listOf("n1", "n2", "n3"),
+        )
+        assertTrue(ok)
+        assertEquals("HEAD", server.takeRequest().method)
+        val postReq = server.takeRequest()
+        assertEquals("/v1/separate/n1?priority=background&keep=n1,n2,n3", postReq.path)
+        assertEquals("GET", server.takeRequest().method)
+
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertTrue(RemoteKaraokeClient.cancelPreload("n2", client = client))
+        val delReq = server.takeRequest()
+        assertEquals("DELETE", delReq.method)
+        assertEquals("/v1/preload/n2", delReq.path)
+    }
+
+    @Test
+    fun `alwaysWaitForKaraoke defaults false and toggles cleanly`() {
+        RemoteKaraokeClient.setAlwaysWaitForKaraoke(false)
+        assertEquals(false, RemoteKaraokeClient.alwaysWaitForKaraoke.value)
+        RemoteKaraokeClient.setAlwaysWaitForKaraoke(true)
+        assertTrue(RemoteKaraokeClient.alwaysWaitForKaraoke.value)
+        RemoteKaraokeClient.setAlwaysWaitForKaraoke(false)
+        assertEquals(false, RemoteKaraokeClient.alwaysWaitForKaraoke.value)
+    }
 }

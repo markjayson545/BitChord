@@ -61,6 +61,19 @@ object RemoteKaraokeClient {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    private val _preloadCount = MutableStateFlow(2)
+    val preloadCount: StateFlow<Int> = _preloadCount.asStateFlow()
+
+    private val _alwaysWaitForKaraoke = MutableStateFlow(false)
+    val alwaysWaitForKaraoke: StateFlow<Boolean> = _alwaysWaitForKaraoke.asStateFlow()
+
+    private val _lastServerAvgSegMs = MutableStateFlow<Float?>(null)
+    val lastServerAvgSegMs: StateFlow<Float?> = _lastServerAvgSegMs.asStateFlow()
+
+    /** True while Karaoke or a 4-channel dual-stem stream is active on the current track. */
+    private val _stemPlaybackActive = MutableStateFlow(false)
+    val stemPlaybackActive: StateFlow<Boolean> = _stemPlaybackActive.asStateFlow()
+
     /** When true (set by TV builds), local on-device ONNX/FFT Karaoke is completely disabled. */
     @Volatile
     var remoteOnly: Boolean = false
@@ -75,6 +88,7 @@ object RemoteKaraokeClient {
         val cachedTracks: Int,
         val version: Int,
         val latencyMs: Long,
+        val avgSegMs: Float? = null,
     )
 
     class AudioUploadSource(
@@ -135,12 +149,36 @@ object RemoteKaraokeClient {
     }
 
     fun configure(url: String, token: String) {
-        _serverUrl.value = normalizeUrl(url)
+        val nextUrl = normalizeUrl(url)
+        if (nextUrl != _serverUrl.value) {
+            _lastServerAvgSegMs.value = null
+        }
+        _serverUrl.value = nextUrl
         _serverToken.value = token.trim()
         if (_serverUrl.value.isBlank()) {
             _progress.value = null
             _lastError.value = null
+            _lastServerAvgSegMs.value = null
         }
+    }
+
+    fun setPreloadCount(count: Int) {
+        _preloadCount.value = count.coerceIn(0, 5)
+    }
+
+    fun setAlwaysWaitForKaraoke(enabled: Boolean) {
+        _alwaysWaitForKaraoke.value = enabled
+    }
+
+    fun setStemPlaybackActive(active: Boolean) {
+        if (_stemPlaybackActive.value != active) {
+            _stemPlaybackActive.value = active
+        }
+    }
+
+    suspend fun refreshServerMetrics() {
+        if (!isConfigured || _lastServerAvgSegMs.value != null) return
+        checkHealth()
     }
 
     fun authHeaders(token: String = _serverToken.value): Map<String, String> =
@@ -191,6 +229,10 @@ object RemoteKaraokeClient {
                 }
                 val body = resp.body.string()
                 val obj = json.parseToJsonElement(body).jsonObject
+                val avgSegMs = obj["avg_seg_ms"]?.jsonPrimitive?.floatOrNull
+                if (avgSegMs != null && base == _serverUrl.value) {
+                    _lastServerAvgSegMs.value = avgSegMs
+                }
                 HealthInfo(
                     status = obj["status"]?.jsonPrimitive?.content ?: "ok",
                     backend = obj["backend"]?.jsonPrimitive?.content ?: "unknown",
@@ -198,6 +240,7 @@ object RemoteKaraokeClient {
                     cachedTracks = obj["cached_tracks"]?.jsonPrimitive?.intOrNull ?: 0,
                     version = obj["version"]?.jsonPrimitive?.intOrNull ?: 1,
                     latencyMs = latency,
+                    avgSegMs = avgSegMs,
                 )
             }
         }
@@ -425,6 +468,7 @@ object RemoteKaraokeClient {
         client: OkHttpClient = uploadClient,
         trackTitle: String? = null,
         trackArtist: String? = null,
+        keepVideoIds: List<String> = emptyList(),
     ): Boolean = withContext(Dispatchers.IO) {
         val base = normalizeUrl(baseUrl)
         if (base.isEmpty() || videoId.isBlank()) return@withContext false
@@ -458,9 +502,19 @@ object RemoteKaraokeClient {
             override fun writeTo(sink: BufferedSink) = source.writeTo(sink)
         }
 
+        val keepParam = keepVideoIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(10)
+            .joinToString(",") { encodeSegment(it) }
+            .takeIf { it.isNotEmpty() }
+            ?.let { "&keep=$it" }
+            .orEmpty()
+
         val postCode = runCatching {
             val req = Request.Builder()
-                .url("$base/v1/separate/$encodedId?priority=background")
+                .url("$base/v1/separate/$encodedId?priority=background$keepParam")
                 .applyAuth(token)
                 .applyHeaders(metaHeaders)
                 .header("Prefer", "respond-async")
@@ -506,6 +560,24 @@ object RemoteKaraokeClient {
             }
         }
         false
+    }
+
+    suspend fun cancelPreload(
+        videoId: String,
+        baseUrl: String = _serverUrl.value,
+        token: String = _serverToken.value,
+        client: OkHttpClient = Http.transportClient,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val base = normalizeUrl(baseUrl)
+        if (base.isEmpty() || videoId.isBlank()) return@withContext false
+        runCatching {
+            val req = Request.Builder()
+                .url("$base/v1/preload/${encodeSegment(videoId)}")
+                .applyAuth(token)
+                .delete()
+                .build()
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
     }
 
     private fun resolveStreamUrl(base: String, raw: String): String =

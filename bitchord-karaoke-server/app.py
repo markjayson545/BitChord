@@ -53,9 +53,10 @@ MODELS_DIR = os.getenv("MODELS_DIR", "/models")
 KARAOKE_BACKEND = os.getenv("KARAOKE_BACKEND", "scnet_q8")
 KARAOKE_FORMAT = os.getenv("KARAOKE_FORMAT", "opus")
 KARAOKE_DEVICE = os.getenv("KARAOKE_DEVICE", "auto")
+KARAOKE_PRECISION = os.getenv("KARAOKE_PRECISION", "fp32")
 INFERENCE_WORKERS = int(os.getenv("INFERENCE_WORKERS", "0"))
 GPU_MEM_LIMIT_MB = int(os.getenv("GPU_MEM_LIMIT_MB", "2560"))
-ORT_THREADS = int(os.getenv("ORT_THREADS", "4"))
+ORT_THREADS = int(os.getenv("ORT_THREADS", "6"))
 MAX_CACHE_GB = float(os.getenv("MAX_CACHE_GB", "10"))
 MAX_UPLOAD_MB = float(os.getenv("MAX_UPLOAD_MB", "100"))
 MAX_UPLOAD_BYTES = max(1, int(MAX_UPLOAD_MB * 1024 * 1024))
@@ -333,6 +334,7 @@ separator_engine = StemSeparatorEngine(
     device=KARAOKE_DEVICE,
     inference_workers=INFERENCE_WORKERS,
     gpu_mem_limit_mb=GPU_MEM_LIMIT_MB,
+    precision=KARAOKE_PRECISION,
 )
 
 video_locks: dict[str, asyncio.Lock] = {}
@@ -344,7 +346,9 @@ global_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 _foreground_active = 0
 _foreground_idle = asyncio.Event()
 _foreground_idle.set()
-_active_background_vid: str | None = None
+_bg_queue: list[str] = []
+_bg_running: str | None = None
+_bg_state_changed = asyncio.Event()
 HLS_CLEANUP_DELAY_SECONDS = 600.0
 
 
@@ -374,17 +378,43 @@ def _enter_foreground() -> None:
     _foreground_idle.clear()
 
 
+def _signal_bg_change() -> None:
+    _bg_state_changed.set()
+
+
+def _release_bg_slot(video_id: str) -> None:
+    global _bg_running
+    changed = False
+    if video_id in _bg_queue:
+        _bg_queue.remove(video_id)
+        changed = True
+    if _bg_running == video_id:
+        _bg_running = None
+        changed = True
+    if changed:
+        _signal_bg_change()
+
+
+def _enqueue_bg_job(video_id: str) -> int:
+    if video_id not in _bg_queue:
+        _bg_queue.append(video_id)
+    _signal_bg_change()
+    return _bg_queue.index(video_id) + 1
+
+
 def _exit_foreground() -> None:
     global _foreground_active
     _foreground_active = max(0, _foreground_active - 1)
     if _foreground_active == 0:
         _foreground_idle.set()
+        _signal_bg_change()
 
 
-def _promote_job_to_foreground(job: JobState, want_hls: bool, start_ms: int) -> None:
+def _promote_job_to_foreground(video_id: str, job: JobState, want_hls: bool, start_ms: int) -> None:
     if job.done_event.is_set():
         return
     job.cancel_event.clear()
+    _release_bg_slot(video_id)
     if want_hls:
         job.want_hls = True
         job.requested_start_ms = max(0, start_ms)
@@ -405,10 +435,12 @@ def _promote_job_to_foreground(job: JobState, want_hls: bool, start_ms: int) -> 
         session.prioritize(target_seg)
 
 
-def _cancel_stale_background_job(new_vid: str) -> None:
-    global _active_background_vid
-    prev_vid = _active_background_vid
-    if prev_vid is not None and prev_vid != new_vid:
+def _prune_background_jobs(new_vid: str, keep_ids: set[str] | None) -> None:
+    """Cancel obsolete background preload jobs outside keep_ids ∪ {new_vid}."""
+    allowed = {new_vid} if keep_ids is None else (keep_ids | {new_vid})
+    for prev_vid in list(_bg_queue):
+        if prev_vid in allowed:
+            continue
         prev_job = jobs.get(prev_vid)
         if (
             prev_job is not None
@@ -418,30 +450,44 @@ def _cancel_stale_background_job(new_vid: str) -> None:
         ):
             logger.info("[CANCELLED] %s | background pre-process superseded by next track", metadata_store.label(prev_vid))
             prev_job.cancel_event.set()
-    _active_background_vid = new_vid
+            _release_bg_slot(prev_vid)
 
 
 async def _wait_for_background_turn(job: JobState, video_id: str = "") -> bool:
-    """Wait until foreground is idle, this job is promoted, or it is cancelled. Returns False if cancelled."""
-    if job.priority == "foreground" or _foreground_idle.is_set():
-        return not (job.cancel_event.is_set() and job.priority != "foreground" and not job.want_hls)
-    if video_id:
-        logger.info("[PRELOAD]   %s | paused (yielding to active track)", metadata_store.label(video_id))
-    wait_idle = asyncio.create_task(_foreground_idle.wait())
-    wait_promo = asyncio.create_task(job.promoted_event.wait())
-    wait_cancel = asyncio.create_task(job.cancel_event.wait())
-    pending: set[asyncio.Task] = set()
-    try:
-        _, pending = await asyncio.wait(
-            {wait_idle, wait_promo, wait_cancel},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-    finally:
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-    return not (job.cancel_event.is_set() and job.priority != "foreground" and not job.want_hls)
+    """Wait until foreground is idle AND this job is first in preload queue, promoted, or cancelled."""
+    global _bg_running
+    logged_pause = False
+    while job.priority != "foreground":
+        if job.cancel_event.is_set() and not job.want_hls:
+            return False
+        head_ok = (_bg_running is None and (not _bg_queue or _bg_queue[0] == video_id)) or _bg_running == video_id
+        if _foreground_idle.is_set() and head_ok:
+            if video_id:
+                _bg_running = video_id
+            return True
+        if video_id and not logged_pause:
+            logged_pause = True
+            if not _foreground_idle.is_set():
+                logger.info("[PRELOAD]   %s | paused (yielding to active track)", metadata_store.label(video_id))
+            elif video_id in _bg_queue:
+                pos = _bg_queue.index(video_id) + 1
+                logger.info("[PRELOAD]   %s | queued (#%d of %d)", metadata_store.label(video_id), pos, len(_bg_queue))
+        _bg_state_changed.clear()
+        wait_turn = asyncio.create_task(_bg_state_changed.wait())
+        wait_promo = asyncio.create_task(job.promoted_event.wait())
+        wait_cancel = asyncio.create_task(job.cancel_event.wait())
+        pending: set[asyncio.Task] = set()
+        try:
+            _, pending = await asyncio.wait(
+                {wait_turn, wait_promo, wait_cancel},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+    return True
 
 
 def _prune_state() -> None:
@@ -532,7 +578,6 @@ async def _run_scnet_job(
     mix: np.ndarray | None = None,
 ) -> None:
     """Unified SCNet job supporting background pre-processing and instant promotion to HLS streaming."""
-    global _active_background_vid
     lock = _get_lock(video_id)
     inst_full: np.ndarray | None = None
     voc_full: np.ndarray | None = None
@@ -810,14 +855,15 @@ async def _run_scnet_job(
                                     ),
                                 )
 
+                            t0 = time.monotonic()
                             async with global_semaphore:
-                                t0 = time.monotonic()
                                 raw_out = await asyncio.to_thread(separator_engine.run_inference, x_norm)
-                                inst_k, voc_k = await asyncio.to_thread(
-                                    separator_engine.reconstruct_segment,
-                                    mix, s_k, e_k, win_start, win_len, raw_out, mean, std,
-                                )
-                                elapsed_s = time.monotonic() - t0
+                            # Keep iSTFT reconstruction off the GPU semaphore so the next segment can start immediately.
+                            inst_k, voc_k = await asyncio.to_thread(
+                                separator_engine.reconstruct_segment,
+                                mix, s_k, e_k, win_start, win_len, raw_out, mean, std,
+                            )
+                            elapsed_s = time.monotonic() - t0
                             inst_full[:, s_k:e_k] = inst_k
                             voc_full[:, s_k:e_k] = voc_k
                             arrays_done[k] = True
@@ -979,8 +1025,7 @@ async def _run_scnet_job(
         if job.counted_as_foreground:
             job.counted_as_foreground = False
             _exit_foreground()
-        if _active_background_vid == video_id:
-            _active_background_vid = None
+        _release_bg_slot(video_id)
         job.finished_at = time.monotonic()
         job.done_event.set()
         _prune_state()
@@ -1155,12 +1200,14 @@ async def health():
         "format": KARAOKE_FORMAT,
         "device": separator_engine.active_device,
         "providers": separator_engine.active_providers,
+        "model": separator_engine.active_model_label,
         "inference_workers": separator_engine.worker_count,
         "avg_seg_ms": separator_engine.avg_seg_ms,
         "cached_tracks": cached_count,
         "cache_used_mb": round(cached_bytes / (1024 * 1024), 1),
         "max_cache_gb": MAX_CACHE_GB,
         "active_jobs": active_jobs,
+        "queued_preloads": len(_bg_queue),
         "active_hls_sessions": len(hls_sessions),
         "version": API_VERSION,
     }
@@ -1252,6 +1299,7 @@ async def separate_track(
     stream: bool = False,
     start_ms: int = 0,
     priority: str = "foreground",
+    keep: str | None = None,
 ):
     vid = _safe_video_id(video_id)
     metadata_store.record(vid, title=x_track_title, artist=x_track_artist)
@@ -1282,7 +1330,7 @@ async def separate_track(
     if active_job is not None and not active_job.done_event.is_set():
         # Promote an in-flight background pre-process job immediately if foreground requests it.
         if job_priority == "foreground":
-            _promote_job_to_foreground(active_job, want_hls=want_stream, start_ms=start_ms)
+            _promote_job_to_foreground(vid, active_job, want_hls=want_stream, start_ms=start_ms)
         if want_stream:
             active_hls = active_job.hls_session
             if active_hls is not None:
@@ -1363,11 +1411,23 @@ async def separate_track(
     if active_job is not None and not active_job.done_event.is_set():
         upload_path.unlink(missing_ok=True)
         if job_priority == "foreground":
-            _promote_job_to_foreground(active_job, want_hls=want_stream, start_ms=start_ms)
+            _promote_job_to_foreground(vid, active_job, want_hls=want_stream, start_ms=start_ms)
         job = active_job
     elif KARAOKE_BACKEND == "scnet_q8" and (want_stream or job_priority == "background"):
         if job_priority == "background":
-            _cancel_stale_background_job(vid)
+            keep_ids: set[str] | None = None
+            if keep is not None and keep.strip():
+                keep_ids = set()
+                for raw_id in keep.split(","):
+                    cleaned = raw_id.strip()
+                    if not cleaned:
+                        continue
+                    try:
+                        keep_ids.add(validate_video_id(cleaned))
+                    except InvalidVideoIdError:
+                        continue
+            _prune_background_jobs(vid, keep_ids)
+            _enqueue_bg_job(vid)
         job = JobState(
             status="queued",
             progress=0.0,
@@ -1507,6 +1567,22 @@ async def hls_media_segment(video_id: str, seg_index: str):
         media_type="audio/mp4",
         headers={"Cache-Control": "public, max-age=3600"},
     )
+
+
+@app.delete("/v1/preload/{video_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(verify_auth)])
+async def cancel_preload(video_id: str):
+    vid = _safe_video_id(video_id)
+    job = jobs.get(vid)
+    if (
+        job is not None
+        and not job.done_event.is_set()
+        and job.priority == "background"
+        and not job.want_hls
+    ):
+        logger.info("[CANCELLED] %s | background preload cancelled by client", metadata_store.label(vid))
+        job.cancel_event.set()
+        _release_bg_slot(vid)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.delete("/v1/cache/{video_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(verify_auth)])
