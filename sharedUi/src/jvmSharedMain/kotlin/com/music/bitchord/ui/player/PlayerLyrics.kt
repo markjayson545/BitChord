@@ -738,6 +738,7 @@ private fun rememberLyricClock(
     playhead: LyricPlayhead,
     isPlaying: Boolean,
     active: Boolean = true,
+    targetFps: Int = 60,
 ): MutableLongState {
     val clock = remember(trackKey) {
         mutableLongStateOf(Snapshot.withoutReadObservation { playhead.positionMs })
@@ -767,9 +768,13 @@ private fun rememberLyricClock(
     // One loop for the whole run, reading the playhead itself. Keyed on the
     // reading instead, every reading restarted it, and each restart spent a
     // frame waiting for its first frame time — a hitch twice a second.
-    LaunchedEffect(engine, playhead, isPlaying, active, foreground) {
+    LaunchedEffect(engine, playhead, isPlaying, active, foreground, targetFps) {
         if (!isPlaying || !active || !foreground) return@LaunchedEffect
         engine.restart()
+        val periodNanos = if (targetFps in 1 until 60) 1_000_000_000L / targetFps else 0L
+        var lastTickNanos = 0L
+        var lastBucket = Long.MIN_VALUE
+        var aligned = false
         while (true) {
             withFrameNanos { frameNanos ->
                 // Readings are stamped on the System.nanoTime clock. The frame
@@ -778,6 +783,13 @@ private fun rememberLyricClock(
                 // two are seconds apart and the real clock is used instead.
                 val system = System.nanoTime()
                 val now = if (abs(system - frameNanos) < SAME_CLOCK_NANOS) frameNanos else system
+                if (periodNanos > 0L) {
+                    val nextBucket = FramePaceAnchor.shouldAdvance(now, lastTickNanos, lastBucket, periodNanos, aligned)
+                    if (nextBucket < 0L) return@withFrameNanos
+                    if (lastBucket != Long.MIN_VALUE) aligned = true
+                    lastTickNanos = now
+                    lastBucket = nextBucket
+                }
                 clock.longValue = engine.frame(nanosToMs(now), playhead.reading(isPlaying))
             }
         }
@@ -1835,10 +1847,18 @@ internal fun LyricsPanel(
     focusTop: Dp? = null,
     /** Disables per-row RenderEffect blur without altering global settings. */
     suppressBlur: Boolean = false,
+    /** Skips offscreen FBO layers, feathered DstIn masks, and word-rise replays for low-RAM TV GPUs. */
+    lightweightMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val panelPlaying = isPlaying && active
-    val clock = rememberLyricClock(trackKey, playhead, isPlaying, active)
+    val clock = rememberLyricClock(
+        trackKey = trackKey,
+        playhead = playhead,
+        isPlaying = isPlaying,
+        active = active,
+        targetFps = if (lightweightMode) 30 else 60,
+    )
     val subReveal = rememberSubLyricsReveal(subLines, trackKey)
 
     val isSynced = remember(lines) { lines.any { it.timeMs > 0L } }
@@ -1868,7 +1888,7 @@ internal fun LyricsPanel(
                 -1
             } else {
                 val now = clock.longValue
-                activeLyricRows(lines, now + scrollLead(lines, now)).firstOrNull() ?: -1
+                firstActiveLyricRow(lines, now + scrollLead(lines, now))
             }
         }
     }
@@ -2091,7 +2111,7 @@ internal fun LyricsPanel(
             // below takes taps at the initial pass, so while a pick is open it
             // would swallow every choice before the row ever saw it.
             .revealLyricsControlsOnTap(!controlsOpen && !picking, onBottomHalfTap)
-            .fadingEdges(),
+            .then(if (lightweightMode) Modifier else Modifier.fadingEdges()),
         // Each row carries GLOW_ROOM of its own inset for the halo, so the
         // list hands that much back — otherwise the lines would sit a glow's
         // width further apart and further in than they used to.
@@ -2109,7 +2129,11 @@ internal fun LyricsPanel(
         ),
         verticalArrangement = Arrangement.spacedBy(0.dp),
     ) {
-        itemsIndexed(lines) { index, line ->
+        val blurEnabled = isSynced && !disableBlur && lyricsBlur && renderEffectBlurSupported
+        itemsIndexed(
+            items = lines,
+            contentType = { _, line -> if (line.isGap) "gap" else "line" },
+        ) { index, line ->
             if (!isSynced && isGeniusSectionHeader(line.text)) {
                 val sectionTitle = line.text.removePrefix("[").removeSuffix("]").trim()
                 Column(
@@ -2157,14 +2181,18 @@ internal fun LyricsPanel(
             // the same floor rather than fading to nothing.
             val falloff = if (centerFocus) LINE_FALLOFF_ALPHA else LINE_FALLOFF_ALPHA_PHONE
             val step = distance.coerceAtMost(falloff.lastIndex)
-            val blur by animateDpAsState(
-                targetValue = when {
-                    !isSynced || disableBlur || !lyricsBlur || browsing || isActive -> 0.dp
-                    else -> LINE_FALLOFF_BLUR[step.coerceAtMost(LINE_FALLOFF_BLUR.lastIndex)]
-                },
-                animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
-                label = "lyricBlur",
-            )
+            val blur by if (blurEnabled) {
+                animateDpAsState(
+                    targetValue = when {
+                        browsing || isActive -> 0.dp
+                        else -> LINE_FALLOFF_BLUR[step.coerceAtMost(LINE_FALLOFF_BLUR.lastIndex)]
+                    },
+                    animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
+                    label = "lyricBlur",
+                )
+            } else {
+                rememberUpdatedState(0.dp)
+            }
             val lineAlpha by animateFloatAsState(
                 targetValue = when {
                     !isSynced -> 0.95f
@@ -2217,7 +2245,7 @@ internal fun LyricsPanel(
                 ) {
                 Box(
                     modifier = Modifier
-                        .blur(blur, BlurredEdgeTreatment.Unbounded)
+                        .then(if (blurEnabled) Modifier.blur(blur, BlurredEdgeTreatment.Unbounded) else Modifier)
                         .clip(RoundedCornerShape(10.dp))
                         // A gap is nothing to pick, so it only ever seeks — and
                         // not even that while a pick is open, where a stray tap
@@ -2334,7 +2362,21 @@ internal fun LyricsPanel(
                         scaleX = scale
                         scaleY = scale
                         transformOrigin = TransformOrigin(if (alignEnd) 1f else 0f, 0.5f)
-                        alpha = lineAlpha
+                        alpha = if (lightweightMode && viewportHeight > 0) {
+                            val info = listState.layoutInfo
+                            val item = info.visibleItemsInfo.firstOrNull { it.index == index }
+                            if (item != null) {
+                                val edgePx = 96.dp.toPx()
+                                val itemCenter = item.offset + item.size * 0.5f
+                                val topFade = ((itemCenter - info.viewportStartOffset) / edgePx).coerceIn(0f, 1f)
+                                val bottomFade = ((info.viewportEndOffset - itemCenter) / edgePx).coerceIn(0f, 1f)
+                                lineAlpha * minOf(topFade, bottomFade)
+                            } else {
+                                lineAlpha
+                            }
+                        } else {
+                            lineAlpha
+                        }
                         // Held back against the list's own movement: the list
                         // has already taken this row part of the way, so giving
                         // back what it has not earned yet is what leaves it
@@ -2359,7 +2401,7 @@ internal fun LyricsPanel(
                                 )
                         }
                     }
-                    .blur(blur, BlurredEdgeTreatment.Unbounded)
+                    .then(if (blurEnabled) Modifier.blur(blur, BlurredEdgeTreatment.Unbounded) else Modifier)
                     .clip(RoundedCornerShape(10.dp))
                     // The chosen lines are marked on the row itself rather
                     // than with a mark beside it: a lane down the side would
@@ -2475,6 +2517,7 @@ internal fun LyricsPanel(
                         room = GLOW_ROOM,
                         alignEnd = alignEnd,
                         laneLocked = duet,
+                        lightweightMode = lightweightMode,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     // A line the service handed back unchanged ("falling
@@ -2493,6 +2536,7 @@ internal fun LyricsPanel(
                             alignEnd = alignEnd,
                             laneLocked = true,
                             rise = false,
+                            lightweightMode = lightweightMode,
                             // Only the rows actually in front of the reader get the
                             // particle pass. Sixty rows' worth of glyph boxes is a
                             // layout walk per frame for text nobody is looking at.
@@ -2535,6 +2579,7 @@ internal fun LyricsPanel(
                                 alignEnd = alignEnd,
                                 laneLocked = duet,
                                 rise = false,
+                                lightweightMode = lightweightMode,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     // No top inset: the lead's own bottom room is
@@ -2562,6 +2607,7 @@ internal fun LyricsPanel(
                                         alignEnd = alignEnd,
                                         laneLocked = duet,
                                         rise = false,
+                                        lightweightMode = lightweightMode,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .revealBelow(subReveal.progress)
@@ -2613,6 +2659,7 @@ private fun PanelVoice(
      * movement competes with the line being read and makes the row look busy.
      */
     rise: Boolean = true,
+    lightweightMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     // Vazirmatn for Persian/Arabic-script lines; Latin lines keep the player's font.
@@ -2643,8 +2690,8 @@ private fun PanelVoice(
             modifier = modifier,
             glowAlpha = glowAlpha,
             glowRoom = room,
-            feather = isActive,
-            rise = rise,
+            feather = isActive && !lightweightMode,
+            rise = rise && !lightweightMode,
             alignEnd = alignEnd,
             laneLocked = laneLocked,
             translationProgress = translationProgress,
@@ -2667,8 +2714,8 @@ private fun PanelVoice(
             modifier = modifier,
             glowAlpha = glowAlpha,
             glowRoom = room,
-            feather = isActive,
-            rise = rise,
+            feather = isActive && !lightweightMode,
+            rise = rise && !lightweightMode,
             alignEnd = alignEnd,
             laneLocked = laneLocked,
             translationProgress = translationProgress,

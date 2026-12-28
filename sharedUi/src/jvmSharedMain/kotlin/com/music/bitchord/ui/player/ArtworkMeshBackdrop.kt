@@ -443,8 +443,10 @@ fun ArtworkMeshBackdrop(
     moving: Boolean = false,
     /** Temporarily pauses [moving] motion without discarding the phase. */
     paused: Boolean = false,
-    /** Target frame rate cap for [moving] motion (e.g. 24 on low-RAM TVs). */
+    /** Target frame rate cap for [moving] motion (e.g. 24 or 30 on low-RAM TVs). */
     targetFps: Int = 60,
+    /** Folds a stronger dark scrim directly into the backdrop pass instead of layering an extra overlay Box. */
+    darkenScrim: Boolean = false,
 ) {
     ArtworkMeshBackdrop(
         mesh = mesh,
@@ -455,6 +457,7 @@ fun ArtworkMeshBackdrop(
         moving = moving,
         paused = paused,
         targetFps = targetFps,
+        darkenScrim = darkenScrim,
     )
 }
 
@@ -472,6 +475,7 @@ internal fun ArtworkMeshBackdrop(
     moving: Boolean = false,
     paused: Boolean = false,
     targetFps: Int = 60,
+    darkenScrim: Boolean = false,
 ) {
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
     val following by rememberUpdatedState(live)
@@ -480,16 +484,29 @@ internal fun ArtworkMeshBackdrop(
     val animateMotion = moving && !paused && !reduceAnimation
     LaunchedEffect(animateMotion, targetFps) {
         if (!animateMotion) return@LaunchedEffect
-        val minFrameNanos = if (targetFps in 1 until 60) 1_000_000_000L / targetFps else 0L
+        val periodNanos = if (targetFps in 1 until 60) 1_000_000_000L / targetFps else 0L
         var lastNanos = 0L
+        var lastBucket = Long.MIN_VALUE
+        var aligned = false
         while (true) {
             withFrameNanos { now ->
                 if (lastNanos == 0L) {
                     lastNanos = now
+                    if (periodNanos > 0L) {
+                        lastBucket = FramePaceAnchor.bucket(now, periodNanos)
+                    }
                     return@withFrameNanos
                 }
-                val delta = now - lastNanos
-                if (delta >= minFrameNanos) {
+                if (periodNanos > 0L) {
+                    val nextBucket = FramePaceAnchor.shouldAdvance(now, lastNanos, lastBucket, periodNanos, aligned)
+                    if (nextBucket < 0L) return@withFrameNanos
+                    val delta = now - lastNanos
+                    motionPhase.floatValue += (delta / 1_000_000_000f).coerceAtMost(0.25f)
+                    lastNanos = now
+                    lastBucket = nextBucket
+                    aligned = true
+                } else {
+                    val delta = now - lastNanos
                     // Advance in radians-per-second (~1 full unit per second).
                     motionPhase.floatValue += (delta / 1_000_000_000f).coerceAtMost(0.25f)
                     lastNanos = now
@@ -592,7 +609,7 @@ internal fun ArtworkMeshBackdrop(
 
         // Enough of a scrim to keep white text off a bright sleeve, and no
         // more. Cached top-level so zero Brush allocations happen per frame.
-        drawRect(brush = MeshBackdropScrim)
+        drawRect(brush = if (darkenScrim) DarkenedMeshBackdropScrim else MeshBackdropScrim)
     }
 }
 
@@ -600,6 +617,13 @@ private val MeshBackdropScrim = Brush.verticalGradient(
     colors = listOf(
         Color.Black.copy(alpha = 0.06f),
         Color.Black.copy(alpha = 0.30f),
+    ),
+)
+
+private val DarkenedMeshBackdropScrim = Brush.verticalGradient(
+    colors = listOf(
+        Color.Black.copy(alpha = 0.27f),
+        Color.Black.copy(alpha = 0.45f),
     ),
 )
 
@@ -656,7 +680,7 @@ private fun DrawScope.drawMesh(
         // Draw into a centered square larger than the viewport diagonal plus max drift
         // so rotating layers never expose straight edges on widescreen TVs.
         val diag = hypot(size.width, size.height)
-        val dstSide = (diag * 1.38f).roundToInt().coerceAtLeast(1)
+        val dstSide = (diag * 1.20f).roundToInt().coerceAtLeast(1)
         val dstSize = IntSize(dstSide, dstSide)
         val dstOffset = IntOffset(
             (cx - dstSide * 0.5f).roundToInt(),

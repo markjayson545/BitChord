@@ -43,6 +43,7 @@ import com.music.bitchord.BuildConfig
 import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.data.AppUpdateChecker
 import com.music.bitchord.data.canvas.CanvasCache
+import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.playback.AudioCache
@@ -65,8 +66,13 @@ import com.music.bitchord.ui.tv.dialogs.TvAboutDialog
 import com.music.bitchord.ui.tv.dialogs.TvConnectSettingsDialog
 import com.music.bitchord.ui.tv.dialogs.TvEqualizerDialog
 import com.music.bitchord.ui.tv.dialogs.TvLyricsSourcesDialog
+import com.music.bitchord.ui.tv.dialogs.TvMusicQualityDialog
 import com.music.bitchord.ui.tv.dialogs.TvRefreshRateDialog
 import com.music.bitchord.ui.tv.dialogs.TvScrobbleDialog
+import com.music.bitchord.ui.tv.dialogs.TvVideoQualityDialog
+import com.music.bitchord.ui.tv.player.tvVideoQualityLabel
+import com.music.bitchord.ui.player.MusicVideoEngine
+import com.music.bitchord.ui.tv.TvVideoProfile
 import com.music.bitchord.data.settings.TvPlayerStyle
 import com.music.bitchord.ui.tv.dialogs.TvThemeDialog
 import com.music.bitchord.ui.tv.dialogs.TvUpdateDialog
@@ -86,6 +92,8 @@ private enum class SettingsSheet {
     Theme,
     RefreshRate,
     Equalizer,
+    MusicQuality,
+    VideoQuality,
     Connect,
     GuestWeb,
     Scrobbling,
@@ -205,6 +213,39 @@ fun TvSettingsScreen(
             }
 
             item(key = "hdr_playback", contentType = "header") { TvListHeader("Playback") }
+            item(key = "music_quality", contentType = "row") {
+                val musicQuality by AppSettings.audioQualityWifi.collectAsStateWithLifecycle()
+                TvListRow(
+                    title = "Music Quality",
+                    value = musicQuality.label,
+                    onFocused = { blurb = "Audio streaming quality ceiling for music on this TV." },
+                    onClick = { sheet = SettingsSheet.MusicQuality },
+                )
+            }
+            item(key = "youtube_premium_audio", contentType = "row") {
+                val ytPremium by AppSettings.youtubePremiumAudio.collectAsStateWithLifecycle()
+                TvListRow(
+                    title = "YouTube Premium Audio",
+                    value = onOff(ytPremium),
+                    onFocused = { blurb = "Requests ~256 kbps Opus audio when signed in with a YouTube Premium account." },
+                    onClick = {
+                        AppSettings.setYoutubePremiumAudio(!ytPremium)
+                        StreamResolver.forgetResolved()
+                    },
+                )
+            }
+            item(key = "video_quality", contentType = "row") {
+                val videoQuality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
+                val profile = remember(context) { TvVideoProfile.cached ?: TvVideoProfile.resolve(context) }
+                val label = videoQuality.held?.let(::tvVideoQualityLabel)
+                    ?: "Auto · Up to ${tvVideoQualityLabel(profile.autoHeightCap)}"
+                TvListRow(
+                    title = "Video Quality",
+                    value = label,
+                    onFocused = { blurb = "Preferred playback resolution for music videos. This TV supports up to ${tvVideoQualityLabel(profile.autoHeightCap)}." },
+                    onClick = { sheet = SettingsSheet.VideoQuality },
+                )
+            }
             item(key = "automix", contentType = "row") {
                 val automix by AppSettings.smartFadeEnabled.collectAsStateWithLifecycle()
                 val automixModels by AutomixModels.state.collectAsStateWithLifecycle()
@@ -677,6 +718,8 @@ fun TvSettingsScreen(
         SettingsSheet.Theme -> TvThemeDialog(onDismiss = { sheet = null })
         SettingsSheet.RefreshRate -> TvRefreshRateDialog(onDismiss = { sheet = null })
         SettingsSheet.Equalizer -> TvEqualizerDialog(onDismiss = { sheet = null })
+        SettingsSheet.MusicQuality -> TvMusicQualityDialog(onDismiss = { sheet = null })
+        SettingsSheet.VideoQuality -> TvVideoQualityDialog(onDismiss = { sheet = null })
         SettingsSheet.Connect -> TvConnectSettingsDialog(onDismiss = { sheet = null })
         SettingsSheet.GuestWeb -> com.music.bitchord.ui.tv.dialogs.TvGuestWebSettingsDialog(onDismiss = { sheet = null })
         SettingsSheet.Scrobbling -> TvScrobbleDialog(onDismiss = { sheet = null })

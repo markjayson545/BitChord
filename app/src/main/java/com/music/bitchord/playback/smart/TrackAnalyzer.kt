@@ -72,11 +72,11 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
             java.io.File(context.filesDir, BeatTracker.RETIRED_MODEL_ASSET).delete()
             AutomixModels.path(AutomixModels.BEAT)
         },
-        inferenceThreads = { AppSettings.automixPerformanceMode.value.inferenceThreads },
+        inferenceThreads = { AppSettings.automixPerformanceMode.value.inferenceThreads.coerceAtMost(maxInferenceThreads) },
     )
     private val vocals = VocalTracker(
         modelPath = { AutomixModels.path(AutomixModels.VOCALS) },
-        inferenceThreads = { AppSettings.automixPerformanceMode.value.inferenceThreads },
+        inferenceThreads = { AppSettings.automixPerformanceMode.value.inferenceThreads.coerceAtMost(maxInferenceThreads) },
     )
 
     init {
@@ -238,7 +238,7 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "bitchord-smart-analysis").apply {
             isDaemon = true
-            priority = Thread.NORM_PRIORITY
+            priority = if (forceLowPriority) Thread.MIN_PRIORITY else Thread.NORM_PRIORITY
         }
     }
 
@@ -318,6 +318,16 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         if (overheated) {
             restoreOnce(trackId)
             return
+        }
+        // On TV, defer heavy ONNX/Opus analysis during the first few seconds of a
+        // new track so initial audio/video playback gets full CPU/IO headroom.
+        val graceMs = trackStartGraceMs
+        if (graceMs > 0L) {
+            val sinceTransition = SystemClock.elapsedRealtime() - lastTrackTransitionAtMs
+            if (sinceTransition in 0L until graceMs) {
+                restoreOnce(trackId)
+                return
+            }
         }
         val analysisUri = analysisUriFor(trackId, uri) ?: return
 
@@ -412,13 +422,14 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
         executor.execute {
             try {
-                // Efficient mode yields to decoding and playback rather than
-                // competing for a core. Thread count remains the speed knob.
+                // TV forces lowest priority so analysis never starves audio/video/UI threads.
+                // Efficient mode yields to decoding and playback rather than competing for a core.
                 Process.setThreadPriority(
-                    if (AppSettings.automixPerformanceMode.value == AutomixPerformanceMode.EFFICIENT) {
-                        Process.THREAD_PRIORITY_BACKGROUND
-                    } else {
-                        Process.THREAD_PRIORITY_DEFAULT
+                    when {
+                        forceLowPriority -> Process.THREAD_PRIORITY_LOWEST
+                        AppSettings.automixPerformanceMode.value == AutomixPerformanceMode.EFFICIENT ->
+                            Process.THREAD_PRIORITY_BACKGROUND
+                        else -> Process.THREAD_PRIORITY_DEFAULT
                     },
                 )
                 // [restoreOnce] queues onto this same single-threaded executor,
@@ -1529,8 +1540,20 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         vocals.release()
     }
 
-    private companion object {
-        const val TAG = "BitChordTrackAnalyzer"
+    companion object {
+        /** Force lowest thread priority for Automix analysis (enabled on TV by TvStartup). */
+        @Volatile var forceLowPriority: Boolean = false
+
+        /** Upper cap on ONNX inference threads (clamped to 1 on <=4-core TVs by TvStartup). */
+        @Volatile var maxInferenceThreads: Int = Int.MAX_VALUE
+
+        /** Grace period after a track transition before starting new heavy analysis. */
+        @Volatile var trackStartGraceMs: Long = 0L
+
+        /** Timestamp ([SystemClock.elapsedRealtime]) of the most recent track transition. */
+        @Volatile var lastTrackTransitionAtMs: Long = 0L
+
+        private const val TAG = "BitChordTrackAnalyzer"
 
         /**
          * What an unmeasured instant reads as. Below the policy's VOCAL_ACTIVE_THRESHOLD by

@@ -18,13 +18,16 @@ import com.music.bitchord.playback.swapToVersion
 import com.music.bitchord.ui.player.MusicVideoEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
  * TV-local video quality label (mirrors sharedUi's internal `videoQualityLabel`).
  */
 internal fun tvVideoQualityLabel(height: Int): String = when {
+    height >= 4320 -> "8K"
     height >= 2160 -> "4K"
     height >= 1440 -> "2K"
     height >= 1080 -> "FullHD"
@@ -41,9 +44,16 @@ class TvVersionSwitcher {
     var isSwitching by mutableStateOf(false)
         private set
 
+    /** True while switching toward a video version; false while switching toward music-only. */
+    var switchingToVideo by mutableStateOf(false)
+        private set
+
     /** Non-null while an Audio -> Video switch is in flight, so the UI can drop Canvas immediately. */
     var pendingVideoId by mutableStateOf<String?>(null)
         private set
+
+    private var switchingTargetId: String? = null
+    private var switchTimeoutJob: Job? = null
 
     private val warmScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -59,10 +69,51 @@ class TvVersionSwitcher {
      * Deliberately does not forget pairs on track change any more: the
      * durable [VersionChoiceStore] keys choices by track pair, so A -> B -> A
      * (or a reopened player, or a restarted process) still switches back
-     * instantly instead of re-resolving. The in-memory mirrors below are
-     * keyed by id checks at every use, so a stale pair is inert.
+     * instantly instead of re-resolving. Clears active switching feedback once
+     * the controller actually lands on the requested counterpart.
      */
-    fun onTrackChanged(videoId: String) = Unit
+    fun onTrackChanged(videoId: String) {
+        if (switchingTargetId != null && videoId == switchingTargetId) {
+            clearSwitchingState()
+        }
+    }
+
+    private fun clearSwitchingState() {
+        switchTimeoutJob?.cancel()
+        switchTimeoutJob = null
+        switchingTargetId = null
+        pendingVideoId = null
+        switchingToVideo = false
+        isSwitching = false
+    }
+
+    private fun beginAsyncSwap(
+        target: Song,
+        controller: MediaController,
+        context: Context,
+        sourceId: String,
+    ) {
+        switchTimeoutJob?.cancel()
+        isSwitching = true
+        switchingToVideo = target.isVideo
+        switchingTargetId = target.videoId
+        pendingVideoId = if (target.isVideo) target.videoId else null
+        if (target.isVideo) {
+            MusicVideoEngine.preload(
+                target.videoId,
+                mappedVideoStartMs(sourceId, target.videoId, controller),
+                context,
+            )
+        }
+        controller.swapToVersion(target)
+        val expectedId = target.videoId
+        switchTimeoutJob = warmScope.launch(Dispatchers.Main) {
+            delay(SWITCH_TIMEOUT_MS)
+            if (switchingTargetId == expectedId) {
+                clearSwitchingState()
+            }
+        }
+    }
 
     private var preloadInFlightFor: String? = null
 
@@ -180,16 +231,7 @@ class TvVersionSwitcher {
                 convertedVideoId = null
             }
             VersionChoiceStore.record(song, target)
-            if (target.isVideo) {
-                pendingVideoId = target.videoId
-                MusicVideoEngine.preload(
-                    target.videoId,
-                    mappedVideoStartMs(song.videoId, target.videoId, controller),
-                    context,
-                )
-            }
-            controller.swapToVersion(target)
-            if (target.isVideo) pendingVideoId = null
+            beginAsyncSwap(target, controller, context, song.videoId)
             return
         }
 
@@ -198,7 +240,7 @@ class TvVersionSwitcher {
         if (originalVideo != null && convertedAudioId == song.videoId) {
             convertedFromVideo = null
             convertedAudioId = null
-            controller.swapToVersion(originalVideo)
+            beginAsyncSwap(originalVideo, controller, context, song.videoId)
             return
         }
 
@@ -207,7 +249,7 @@ class TvVersionSwitcher {
         if (originalAudio != null && convertedVideoId == song.videoId) {
             convertedFromAudio = null
             convertedVideoId = null
-            controller.swapToVersion(originalAudio)
+            beginAsyncSwap(originalAudio, controller, context, song.videoId)
             return
         }
 
@@ -232,6 +274,7 @@ class TvVersionSwitcher {
         ) return
 
         isSwitching = true
+        switchingToVideo = false
         val holdUntilAligned = AppSettings.smartVersionAlignment.value
         if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = true
         try {
@@ -260,10 +303,12 @@ class TvVersionSwitcher {
             )
             if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
             VersionChoiceStore.record(song, target)
-            controller.swapToVersion(target)
+            beginAsyncSwap(target, controller, context, song.videoId)
         } finally {
             if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
-            isSwitching = false
+            if (switchingTargetId == null) {
+                clearSwitchingState()
+            }
         }
     }
 
@@ -279,6 +324,7 @@ class TvVersionSwitcher {
         ) return
 
         isSwitching = true
+        switchingToVideo = true
         val holdUntilAligned = AppSettings.smartVersionAlignment.value
         if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = true
         try {
@@ -307,17 +353,16 @@ class TvVersionSwitcher {
             )
             if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
             VersionChoiceStore.record(song, target)
-            pendingVideoId = target.videoId
-            MusicVideoEngine.preload(
-                target.videoId,
-                mappedVideoStartMs(song.videoId, target.videoId, controller),
-                context,
-            )
-            controller.swapToVersion(target)
+            beginAsyncSwap(target, controller, context, song.videoId)
         } finally {
             if (holdUntilAligned) AppSettings.versionAlignmentInProgress.value = false
-            pendingVideoId = null
-            isSwitching = false
+            if (switchingTargetId == null) {
+                clearSwitchingState()
+            }
         }
+    }
+
+    private companion object {
+        const val SWITCH_TIMEOUT_MS = 10_000L
     }
 }

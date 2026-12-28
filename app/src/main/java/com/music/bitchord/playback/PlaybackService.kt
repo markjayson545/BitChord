@@ -2259,6 +2259,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            com.music.bitchord.playback.smart.TrackAnalyzer.lastTrackTransitionAtMs = SystemClock.elapsedRealtime()
             invalidateQueueUndo()
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
@@ -9456,16 +9457,21 @@ class PlaybackService : MediaLibraryService() {
      *    is genuinely struggling, and coming back with a second of audio in
      *    hand only buys the next stall.
      */
-    private fun farBufferingLoadControl() = DefaultLoadControl.Builder()
-        .setBufferDurationsMs(
-            DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-            /* maxBufferMs = */ FAR_BUFFER_MS,
-            /* bufferForPlaybackMs = */ START_PLAYBACK_MS,
-            /* bufferForPlaybackAfterRebufferMs = */ RESUME_PLAYBACK_MS,
-        )
-        .setTargetBufferBytes(FAR_BUFFER_BYTES)
-        .setBackBuffer(/* backBufferDurationMs = */ BACK_BUFFER_MS, /* retainBackBufferFromKeyframe = */ true)
-        .build()
+    private fun farBufferingLoadControl(): DefaultLoadControl {
+        // TV AudioFlinger has higher HAL write latency (~160ms), so prime slightly
+        // more audio before starting to prevent initial underruns.
+        val startMs = if (MusicVideoLimits.useCompactBuffer) TV_START_PLAYBACK_MS else START_PLAYBACK_MS
+        return DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                /* maxBufferMs = */ FAR_BUFFER_MS,
+                /* bufferForPlaybackMs = */ startMs,
+                /* bufferForPlaybackAfterRebufferMs = */ RESUME_PLAYBACK_MS,
+            )
+            .setTargetBufferBytes(FAR_BUFFER_BYTES)
+            .setBackBuffer(/* backBufferDurationMs = */ BACK_BUFFER_MS, /* retainBackBufferFromKeyframe = */ true)
+            .build()
+    }
 
     /**
      * Renderers whose audio sink only skips silence worth skipping.
@@ -13144,15 +13150,21 @@ class PlaybackService : MediaLibraryService() {
         getString(R.string.auto_unavailable_subtitle),
     )
 
+    private val hasCarArtworkProvider by lazy {
+        packageManager.resolveContentProvider("$packageName.carart", 0) != null
+    }
+
     /**
      * A music video's still as the session shows it: [CarArtworkProvider]'s square crop. The car
      * loads its player's and queue's artwork from this URI itself, and a still drawn whole sits
      * letterboxed there; the app's own controllers read the original back through [CarArtwork.original].
      */
-    private fun squareStills(metadata: MediaMetadata): MediaMetadata =
-        metadata.artworkUri?.toString()?.let { CarArtwork.squareStill(it, "$packageName.carart") }
+    private fun squareStills(metadata: MediaMetadata): MediaMetadata {
+        if (!hasCarArtworkProvider) return metadata
+        return metadata.artworkUri?.toString()?.let { CarArtwork.squareStill(it, "$packageName.carart") }
             ?.let { metadata.buildUpon().setArtworkUri(Uri.parse(it)).build() }
             ?: metadata
+    }
 
     /**
      * The speed the session shows: in a car, the listener's own, not the tempo match's.
@@ -13192,8 +13204,10 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun MediaItem.forCar(): MediaItem {
-        val key = mediaMetadata.artworkUri?.toString()?.let { it.artworkAt(CarArtwork.sizePx) ?: it }
-            ?.let(CarArtwork::register)
+        val key = if (!hasCarArtworkProvider) null else {
+            mediaMetadata.artworkUri?.toString()?.let { it.artworkAt(CarArtwork.sizePx) ?: it }
+                ?.let(CarArtwork::register)
+        }
         val explicit = mediaMetadata.extras?.getBoolean(EXTRA_EXPLICIT) == true
         // toMediaItem points a track that is on disk at its file, so this means "plays with no
         // signal" wherever the row came from: Downloads, device files, offline Quick picks, search.
@@ -13351,6 +13365,9 @@ class PlaybackService : MediaLibraryService() {
 
         /** Enough to cover the decoder's own latency, not seconds of dead air. */
         const val START_PLAYBACK_MS = 500
+
+        /** Extra initial audio cushion on TV to absorb higher AudioFlinger HAL write latency. */
+        const val TV_START_PLAYBACK_MS = 800
 
         /** More room after a stall than at the start — see the load control. */
         const val RESUME_PLAYBACK_MS = 2_000

@@ -1368,6 +1368,10 @@ object StreamResolver {
     /** What a picture NewPipe found carries for a profile, where InnerTubeX's carry a catalog id. */
     const val NEWPIPE_VIDEO_PROFILE = "NEWPIPE"
 
+    /** Whether hardware AV1 video decoding is available (set by TvStartup). */
+    @Volatile
+    var allowAv1Video: Boolean = false
+
     /**
      * [videoId]'s picture from NewPipe: a video-only stream at most [maxHeight]
      * tall, for when every client InnerTubeX may use for video has been turned
@@ -1384,8 +1388,9 @@ object StreamResolver {
      * [EXTRACTOR_TIMEOUT_SECONDS], so a picture can't hold up a track's audio for long.
      *
      * H.264 is preferred at a given height and AV1 avoided where anything else
-     * exists: a phone without an AV1 decoder in hardware would decode it in
-     * software, or not at all.
+     * exists unless hardware AV1 decoding is advertised ([allowAv1Video]): a
+     * device without an AV1 decoder in hardware would decode it in software,
+     * or not at all.
      *
      * @return null when NewPipe has no video-only stream either.
      */
@@ -1401,11 +1406,11 @@ object StreamResolver {
                         it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP &&
                         it.height > 0
                 }
-                val decodable = all.filterNot { it.isAv1 }.ifEmpty { all }
+                val decodable = if (allowAv1Video) all else all.filterNot { it.isAv1 }.ifEmpty { all }
                 val fitting = decodable.filter { it.height <= maxHeight }
                     .ifEmpty { decodable.minByOrNull { it.height }?.let(::listOf).orEmpty() }
                 val pick = fitting.maxWithOrNull(
-                    compareBy<NewPipeVideoStream>({ it.height }, { it.isH264 }, { it.bitrate }),
+                    compareBy<NewPipeVideoStream>({ it.height }, { !it.isAv1 }, { it.isH264 }, { it.bitrate }),
                 ) ?: return@withContext null
                 val url = pick.content
                 TrackLog.d(

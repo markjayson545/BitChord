@@ -15,6 +15,7 @@ import coil3.disk.DiskCache
 import coil3.disk.directory
 import coil3.memory.MemoryCache
 import coil3.request.allowHardware
+import coil3.request.allowRgb565
 import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
@@ -320,7 +321,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
                     .maxSizePercent(
                         context,
                         when {
-                            isLowRam -> 0.10
+                            isLowRam -> 0.08
                             isTv -> 0.12
                             else -> 0.20
                         },
@@ -350,6 +351,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
                 }
             }
             .allowHardware(!emulatedGpu)
+            .let { if (isLowRam) it.allowRgb565(true) else it }
             .build()
     }
 

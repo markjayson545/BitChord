@@ -84,7 +84,7 @@ private const val ScrubStepMs = 10_000L
 /** How long the scrubber waits for more presses before it actually seeks. */
 private const val ScrubCommitDelayMs = 650L
 
-private enum class PlayerSheet { Menu, Devices, ConnectSettings }
+private enum class PlayerSheet { Menu, Quality, Devices, ConnectSettings }
 
 /**
  * Now Playing, as Apple Music has it on Apple TV.
@@ -220,7 +220,13 @@ fun TvNowPlayingScreen(
         inputTicks.trySend(Unit)
     }
     val isVideoMode = !versionSwitcher.isAudioVersion(song)
-    val showVideoQuality = showVideo && videoQuality.heights.size >= 2
+    val videoQualityBadge = if (isVideoMode) {
+        (videoQuality.held ?: videoQuality.activeHeight)?.let(::tvVideoQualityLabel)
+            ?.takeIf { it.length <= 4 }
+            ?: "Auto"
+    } else {
+        null
+    }
 
     val togglePlay: () -> Unit = {
         mediaController?.let { if (it.isPlaying) it.pause() else it.play() }
@@ -278,9 +284,10 @@ fun TvNowPlayingScreen(
     }
 
     // The transport steps away after a few idle seconds — never while Up Next
-    // or a sheet is open, a scrub is pending, or the music is paused.
-    LaunchedEffect(controlsVisible, upNextOpen, sheet, isPlaying, scrubTarget) {
-        if (!controlsVisible || upNextOpen || sheet != null || !isPlaying || scrubTarget != null) {
+    // or a sheet is open, a scrub is pending, a version switch is in flight, or
+    // the music is paused.
+    LaunchedEffect(controlsVisible, upNextOpen, sheet, isPlaying, scrubTarget, versionSwitcher.isSwitching) {
+        if (!controlsVisible || upNextOpen || sheet != null || !isPlaying || scrubTarget != null || versionSwitcher.isSwitching) {
             return@LaunchedEffect
         }
         while (true) {
@@ -343,8 +350,6 @@ fun TvNowPlayingScreen(
                 isPlaying = isPlaying,
                 paused = upNextOpen || sheet != null || !LocalTvScreenVisible.current,
             )
-        } else {
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black))
         }
 
         // The stage: takes the remote while the transport is down. Select or a
@@ -446,6 +451,11 @@ fun TvNowPlayingScreen(
                         }
                     }
                 },
+                qualityBadge = videoQualityBadge,
+                onOpenQuality = {
+                    sheet = PlayerSheet.Quality
+                    inputTicks.trySend(Unit)
+                },
                 karaokeAvailable = karaokeAvailable,
                 karaokeOn = karaokeEnabled,
                 vocalLevel = karaokeMix.vocals,
@@ -526,6 +536,19 @@ fun TvNowPlayingScreen(
             )
         }
 
+        if (versionSwitcher.isSwitching) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                TvLoadingPill(
+                    label = if (versionSwitcher.switchingToVideo) "Switching to video…" else "Switching to music…",
+                )
+            }
+        }
+
         TvFlashGlyph(
             flash = flash,
             tick = flashTick,
@@ -543,7 +566,11 @@ fun TvNowPlayingScreen(
             onToggleVersion = onToggleVersion,
             isVideoVersion = isVideoMode,
             versionMissing = versionSwitcher.isMissingCounterpart(song),
-            showVideoQuality = showVideoQuality,
+            showVideoQuality = showVideo,
+            onDismiss = { sheet = null },
+        )
+        PlayerSheet.Quality -> com.music.bitchord.ui.tv.dialogs.TvPlayerQualityDialog(
+            isVideoMode = showVideo,
             onDismiss = { sheet = null },
         )
         PlayerSheet.Devices -> com.music.bitchord.ui.tv.dialogs.TvConnectDevicesDialog(

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MusicNote
@@ -50,11 +51,13 @@ import androidx.compose.ui.unit.dp
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.LikeState
 import com.music.bitchord.data.YtMusicRepository
+import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.PlaylistPrivacy
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.playback.SleepTimer
 import com.music.bitchord.playback.beginRadioQueue
@@ -63,6 +66,7 @@ import com.music.bitchord.playback.playSongs
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.player.MusicVideoEngine
+import com.music.bitchord.ui.tv.TvVideoProfile
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvArtwork
 import com.music.bitchord.ui.tv.components.TvDialog
@@ -135,6 +139,7 @@ fun TvSongActionMenuDialog(
     val karaokeEnabled by AppSettings.karaokeEnabled.collectAsStateWithLifecycle()
     val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
     val videoQuality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
+    val musicQuality by AppSettings.audioQualityWifi.collectAsStateWithLifecycle()
     val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
 
     when (sheet) {
@@ -148,6 +153,10 @@ fun TvSongActionMenuDialog(
         }
         SongSheet.Equalizer -> {
             TvEqualizerDialog(onDismiss = onDismiss)
+            return
+        }
+        SongSheet.MusicQuality -> {
+            TvMusicQualityDialog(onDismiss = onDismiss)
             return
         }
         SongSheet.VideoQuality -> {
@@ -279,9 +288,19 @@ fun TvSongActionMenuDialog(
                     )
                 }
             }
-            if (showVideoQuality && videoQuality.heights.size >= 2) {
+            item(contentType = "action") {
+                TvListRow(
+                    title = "Music Quality",
+                    value = musicQuality.label,
+                    trailingIcon = Icons.Rounded.HighQuality,
+                    onClick = { sheet = SongSheet.MusicQuality },
+                )
+            }
+            if (showVideoQuality) {
                 item(contentType = "action") {
-                    val qualityLabel = videoQuality.held?.let(::tvVideoQualityLabel) ?: "Auto"
+                    val qualityLabel = videoQuality.held?.let(::tvVideoQualityLabel)
+                        ?: videoQuality.activeHeight?.let { "Auto (${tvVideoQualityLabel(it)})" }
+                        ?: "Auto"
                     TvListRow(
                         title = "Video Quality",
                         value = qualityLabel,
@@ -330,7 +349,7 @@ fun TvSongActionMenuDialog(
     }
 }
 
-private enum class SongSheet { Actions, Playlist, Sleep, Equalizer, VideoQuality }
+private enum class SongSheet { Actions, Playlist, Sleep, Equalizer, MusicQuality, VideoQuality }
 
 /**
  * A station seeded from [song], as the phone builds one: YouTube's radio for
@@ -480,39 +499,160 @@ fun TvSleepTimerDialog(onDismiss: () -> Unit) {
     }
 }
 
-/** Picks the music video playback resolution: Auto, or one of the renditions offered. */
+/**
+ * Unified Quality sheet opened directly from the Now Playing transport bar.
+ * Starts on Video Quality in video mode or Music Quality in audio mode, with a
+ * row to jump straight to the other.
+ */
 @Composable
-fun TvVideoQualityDialog(onDismiss: () -> Unit) {
-    val quality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
-    val selected = if (quality.held == null || quality.held !in quality.heights) {
-        quality.activeHeight
+fun TvPlayerQualityDialog(
+    isVideoMode: Boolean,
+    onDismiss: () -> Unit,
+) {
+    var showVideo by remember(isVideoMode) { mutableStateOf(isVideoMode) }
+    if (showVideo) {
+        TvVideoQualityDialog(
+            onOpenMusicQuality = { showVideo = false },
+            onDismiss = onDismiss,
+        )
     } else {
-        quality.held
+        TvMusicQualityDialog(
+            onOpenVideoQuality = { showVideo = true },
+            onDismiss = onDismiss,
+        )
     }
+}
 
-    TvDialog(title = "Video Quality", message = "Applies to music videos on this TV.", onDismissRequest = onDismiss) {
+/** Picks the music streaming quality ceiling (Lossless / High / Medium / Low) and YT Premium Opus toggle. */
+@Composable
+fun TvMusicQualityDialog(
+    onOpenVideoQuality: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    val selected by AppSettings.audioQualityWifi.collectAsStateWithLifecycle()
+    val ytPremium by AppSettings.youtubePremiumAudio.collectAsStateWithLifecycle()
+    val videoQuality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
+
+    TvDialog(
+        title = "Music Quality",
+        message = "Applies to audio streaming on this TV.",
+        onDismissRequest = onDismiss,
+    ) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            AudioQuality.entries.reversed().forEachIndexed { index, quality ->
+                val active = selected == quality
+                val subtitle = when (quality) {
+                    AudioQuality.LOSSLESS -> "Best available · lossless when a source offers it"
+                    AudioQuality.HIGH -> "Up to 320 kbps · high quality audio"
+                    AudioQuality.MEDIUM -> "~171 kbps Opus · balanced"
+                    AudioQuality.LOW -> "~64 kbps · lowest bandwidth"
+                }
+                TvListRow(
+                    title = quality.label,
+                    subtitle = subtitle,
+                    trailingIcon = if (active) Icons.Rounded.Check else null,
+                    modifier = if (index == 0) Modifier.tvInitialFocus() else Modifier,
+                    onClick = {
+                        AppSettings.setAudioQualityWifi(quality)
+                        AppSettings.setAudioQualityCellular(quality)
+                        StreamResolver.forgetResolved()
+                        onDismiss()
+                    },
+                )
+            }
             TvListRow(
-                title = "Auto",
-                value = if (quality.held == null) selected?.let(::tvVideoQualityLabel) else null,
-                trailingIcon = if (quality.held == null) Icons.Rounded.Check else null,
-                modifier = Modifier.tvInitialFocus(),
+                title = "YouTube Premium Audio",
+                subtitle = "~256 kbps Opus for signed-in Premium accounts",
+                value = if (ytPremium) "On" else "Off",
                 onClick = {
-                    MusicVideoEngine.setQuality(null)
-                    onDismiss()
+                    AppSettings.setYoutubePremiumAudio(!ytPremium)
+                    StreamResolver.forgetResolved()
                 },
             )
-            quality.heights.forEach { height ->
-                val isSelected = quality.held != null && selected == height
+            if (onOpenVideoQuality != null) {
+                val videoLabel = videoQuality.held?.let(::tvVideoQualityLabel)
+                    ?: videoQuality.activeHeight?.let { "Auto (${tvVideoQualityLabel(it)})" }
+                    ?: "Auto"
+                TvListRow(
+                    title = "Video Quality",
+                    value = videoLabel,
+                    trailingIcon = Icons.Rounded.OndemandVideo,
+                    onClick = onOpenVideoQuality,
+                )
+            }
+        }
+    }
+}
+
+/** Picks the music video playback resolution: Auto, or one of the renditions offered up to 4K. */
+@Composable
+fun TvVideoQualityDialog(
+    onOpenMusicQuality: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val quality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
+    val musicQuality by AppSettings.audioQualityWifi.collectAsStateWithLifecycle()
+    val profile = remember(context) { TvVideoProfile.cached ?: TvVideoProfile.resolve(context) }
+    val heights = remember(quality.heights, quality.activeHeight, profile.maxHeight) {
+        if (quality.heights.size >= 2) {
+            quality.heights
+        } else {
+            val maxH = maxOf(profile.maxHeight, quality.activeHeight ?: 0, 1080)
+            listOf(2160, 1440, 1080, 720, 480).filter { it <= maxH }
+                .ifEmpty { listOf(1080, 720, 480) }
+        }
+    }
+    val autoValue = when {
+        quality.held != null -> null
+        quality.activeHeight != null -> tvVideoQualityLabel(quality.activeHeight!!)
+        else -> "Up to ${tvVideoQualityLabel(profile.autoHeightCap)}"
+    }
+
+    TvDialog(
+        title = "Video Quality",
+        message = "Applies to music videos on this TV.",
+        onDismissRequest = onDismiss,
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 310.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            item(key = "auto") {
+                TvListRow(
+                    title = "Auto",
+                    value = autoValue,
+                    trailingIcon = if (quality.held == null) Icons.Rounded.Check else null,
+                    modifier = Modifier.tvInitialFocus(),
+                    onClick = {
+                        MusicVideoEngine.setQuality(null, context)
+                        onDismiss()
+                    },
+                )
+            }
+            items(heights, key = { it }) { height ->
+                val isSelected = quality.held == height
                 TvListRow(
                     title = tvVideoQualityLabel(height),
                     value = "${height}p",
                     trailingIcon = if (isSelected) Icons.Rounded.Check else null,
                     onClick = {
-                        MusicVideoEngine.setQuality(height)
+                        MusicVideoEngine.setQuality(height, context)
                         onDismiss()
                     },
                 )
+            }
+            if (onOpenMusicQuality != null) {
+                item(key = "music_quality") {
+                    TvListRow(
+                        title = "Music Quality",
+                        value = musicQuality.label,
+                        trailingIcon = Icons.Rounded.MusicNote,
+                        onClick = onOpenMusicQuality,
+                    )
+                }
             }
         }
     }

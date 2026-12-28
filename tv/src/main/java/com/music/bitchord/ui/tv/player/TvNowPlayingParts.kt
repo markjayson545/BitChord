@@ -41,6 +41,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Laptop
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
@@ -166,23 +167,18 @@ fun TvPlayerBackground(
         return
     }
     val mesh = rememberArtworkMesh(imageUrl = artworkUrl)
-    Box(modifier = modifier.fillMaxSize()) {
-        // ArtworkMeshBackdrop uses a pre-blurred 32x32 texture (4 KB VRAM, zero
-        // live RenderEffect blur), so even low-RAM TVs get the living Apple Music
-        // backdrop unless Reduce Animation is explicitly enabled.
-        ArtworkMeshBackdrop(
-            mesh = mesh,
-            moving = !perf.reduceAnimation,
-            paused = paused || !isPlaying || !screenVisible,
-            targetFps = if (perf.isLowRam || perf.isLowTier) 24 else 60,
-            modifier = Modifier.fillMaxSize(),
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.22f)),
-        )
-    }
+    // ArtworkMeshBackdrop uses a pre-blurred 32x32 texture (4 KB VRAM, zero live
+    // RenderEffect blur). Keep motion active on TVs (throttled to 30 fps on
+    // low-RAM/low-tier boxes, phase-locked to the lyric clock) and fold the
+    // darker scrim directly into the backdrop pass.
+    ArtworkMeshBackdrop(
+        mesh = mesh,
+        moving = !perf.reduceAnimation,
+        paused = paused || !isPlaying || !screenVisible,
+        targetFps = if (perf.isLowRam || perf.isLowTier) 30 else 60,
+        darkenScrim = true,
+        modifier = modifier.fillMaxSize(),
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -362,7 +358,7 @@ internal fun TvNowPlayingStage(
         }
 
         if (showLyrics || side > 0f) {
-            val useOffscreenMask = perf.offscreenMasksEnabled && !karaokeEnabled && !canvasActive && underControls > 0f
+            val useOffscreenMask = perf.offscreenMasksEnabled && !perf.isLowRam && !karaokeEnabled && !canvasActive && underControls > 0f
             val targetLyricsEndPad = if (karaokeEnabled && controlsVisible) 92.dp else 38.dp
             val lyricsEndPad by if (perf.reduceAnimation) {
                 rememberUpdatedState(targetLyricsEndPad)
@@ -422,6 +418,7 @@ internal fun TvNowPlayingStage(
                         onSeekToLine = onSeek,
                         centerFocus = true,
                         suppressBlur = canvasActive || perf.reduceDynamicBlur,
+                        lightweightMode = perf.isLowRam || perf.isLowTier,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -474,8 +471,42 @@ internal fun TvFullscreenVideoStage(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            TvActivityIndicator(size = 36.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f)),
+            )
+            TvLoadingPill(label = "Loading video…")
         }
+    }
+}
+
+/** Centered dark-glass spinner + status label used during Music ↔ Video switches and video load. */
+@Composable
+internal fun TvLoadingPill(
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color.Black.copy(alpha = 0.72f))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        TvActivityIndicator(
+            size = 22.dp,
+            color = Color.White,
+            animateWhenReducedMotion = true,
+        )
+        Text(
+            text = label,
+            style = TvType.Callout.copy(fontWeight = FontWeight.W600),
+            color = TvGlass.TextPrimary,
+            maxLines = 1,
+        )
     }
 }
 
@@ -512,27 +543,27 @@ internal fun TvVideoSubtitleLyrics(
     val perf = LocalTvPerformance.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var livePosMs by remember(trackKey, position.positionMs) {
-        mutableLongStateOf(position.positionMs.coerceAtLeast(0L))
+    // Only write Compose state when the active caption text actually changes,
+    // avoiding ~6Hz recompositions over the fullscreen video SurfaceView.
+    var currentText by remember(trackKey, lyrics) {
+        mutableStateOf(activeVideoCaptionAt(lyrics, position.positionMs.coerceAtLeast(0L)))
     }
-    LaunchedEffect(trackKey, isPlaying, position, durationMs, lifecycleOwner) {
+    LaunchedEffect(trackKey, lyrics, isPlaying, position, durationMs, lifecycleOwner) {
+        val initial = activeVideoCaptionAt(lyrics, position.positionMs.coerceAtLeast(0L))
+        if (currentText != initial) currentText = initial
         if (!isPlaying || !position.advancing || position.sampledAtNanos == 0L) {
-            livePosMs = position.positionMs.coerceAtLeast(0L)
             return@LaunchedEffect
         }
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 val carried = (System.nanoTime() - position.sampledAtNanos) / 1_000_000L
-                val next = (position.positionMs + carried.coerceAtLeast(0L))
+                val posMs = (position.positionMs + carried.coerceAtLeast(0L))
                     .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
-                livePosMs = next
-                delay(160L)
+                val next = activeVideoCaptionAt(lyrics, posMs)
+                if (next != currentText) currentText = next
+                delay(200L)
             }
         }
-    }
-
-    val currentText = remember(lyrics, livePosMs) {
-        activeVideoCaptionAt(lyrics, livePosMs)
     }
 
     val bottomPadding by if (perf.reduceAnimation) {
@@ -634,6 +665,8 @@ internal fun TvTransport(
     switchingVersion: Boolean = false,
     onToggleVersion: (() -> Unit)? = null,
     onVersionFocus: (() -> Unit)? = null,
+    qualityBadge: String? = null,
+    onOpenQuality: (() -> Unit)? = null,
     karaokeAvailable: Boolean = false,
     karaokeOn: Boolean = false,
     vocalLevel: Float = 0.2f,
@@ -769,6 +802,15 @@ internal fun TvTransport(
                         } else {
                             Modifier
                         },
+                    )
+                }
+                if (onOpenQuality != null) {
+                    TvTransportButton(
+                        icon = if (qualityBadge == null) Icons.Rounded.HighQuality else null,
+                        contentDescription = "Quality",
+                        badge = qualityBadge,
+                        active = isVideoMode && qualityBadge != null && qualityBadge != "Auto",
+                        onClick = onOpenQuality,
                     )
                 }
                 if (karaokeAvailable) {
@@ -1083,7 +1125,11 @@ private fun TvTransportButton(
         contentAlignment = Alignment.Center,
     ) {
         if (loading) {
-            TvActivityIndicator(size = size * 0.44f)
+            TvActivityIndicator(
+                size = size * 0.44f,
+                color = if (focused) TvGlass.OnPlatter else TvGlass.TextPrimary,
+                animateWhenReducedMotion = true,
+            )
         } else if (icon != null) {
             Icon(
                 imageVector = icon,
@@ -1092,11 +1138,14 @@ private fun TvTransportButton(
                 modifier = Modifier.size(size * 0.46f),
             )
         } else if (badge != null) {
-            // The phone's Repeat One: the digit in place of the loop.
             Text(
                 text = badge,
-                style = TvType.Body.copy(fontSize = 14.sp, fontWeight = FontWeight.W700),
+                style = TvType.Caption.copy(
+                    fontSize = if (badge.length > 2) 9.sp else 12.sp,
+                    fontWeight = FontWeight.W700,
+                ),
                 color = if (focused) TvGlass.OnPlatter else TvGlass.TextPrimary,
+                maxLines = 1,
             )
         }
     }
@@ -1129,17 +1178,26 @@ private fun TvScrubber(
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val frame = remember { mutableLongStateOf(0L) }
-    LaunchedEffect(isPlaying, lifecycleOwner, perf.reduceAnimation) {
+    LaunchedEffect(isPlaying, lifecycleOwner, perf.reduceAnimation, perf.isLowRam, perf.isLowTier) {
         if (!isPlaying) return@LaunchedEffect
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            if (perf.reduceAnimation) {
-                while (true) {
-                    delay(250L)
-                    frame.longValue = System.nanoTime()
+            when {
+                perf.reduceAnimation -> {
+                    while (true) {
+                        delay(250L)
+                        frame.longValue = System.nanoTime()
+                    }
                 }
-            } else {
-                while (true) {
-                    withFrameNanos { frame.longValue = it }
+                perf.isLowRam || perf.isLowTier -> {
+                    while (true) {
+                        delay(100L)
+                        frame.longValue = System.nanoTime()
+                    }
+                }
+                else -> {
+                    while (true) {
+                        withFrameNanos { frame.longValue = it }
+                    }
                 }
             }
         }

@@ -4,14 +4,18 @@ import android.content.Context
 import androidx.media3.common.MimeTypes
 import androidx.startup.Initializer
 import com.music.bitchord.data.innertube.InnerTubeXResolver
+import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.playback.karaoke.RemoteKaraokeClient
+import com.music.bitchord.playback.smart.TrackAnalyzer
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.player.CanvasPlaybackLimits
+import com.music.bitchord.ui.player.MusicVideoEngine
 import com.music.bitchord.ui.player.MusicVideoLimits
 import com.music.bitchord.ui.tv.DeviceType
 import com.music.bitchord.ui.tv.TvVideoProfile
+import com.music.bitchord.ui.tv.TvVideoTier
 
 /**
  * Runs once at process start, before any activity or the playback service, so
@@ -41,9 +45,15 @@ class TvStartup : Initializer<Unit> {
             CanvasPlaybackLimits.maxVideoBitrate = 2_500_000
             CanvasPlaybackLimits.useCompactBuffer = true
 
-            // Music-video picture, tiered by this box's real decoders: opening
-            // height, decode caps, compact buffering, preload ahead of a
-            // surface, and no alignment-measure wait on a version switch.
+            // Keep Automix background analysis from starving initial playback on 4-core TVs.
+            TrackAnalyzer.forceLowPriority = true
+            TrackAnalyzer.maxInferenceThreads = if (Runtime.getRuntime().availableProcessors() <= 4) 1 else 2
+            TrackAnalyzer.trackStartGraceMs = 4_000L
+
+            // Music-video picture, tiered by this box's real hardware decoders:
+            // loads saved quality prefs up front, enables 4K VP9/AV1 where HW decode exists,
+            // primes high-latency TV OMX pipelines, and avoids eMMC write thrashing.
+            MusicVideoEngine.init(context)
             val profile = TvVideoProfile.resolve(context)
             applyVideoProfile(profile, TvSettings.tvVideoAuto1080p.value, lowRam = lowRam)
         }
@@ -72,18 +82,44 @@ class TvStartup : Initializer<Unit> {
             MusicVideoLimits.maxVideoBitrate = profile.maxBitrate
             MusicVideoLimits.maxVideoFrameRate = profile.maxFrameRate
             MusicVideoLimits.targetBufferBytes = profile.targetBufferBytes
+            MusicVideoLimits.hwAv1Supported = profile.hwAv1Supported
+            StreamResolver.allowAv1Video = profile.hwAv1Supported
             MusicVideoLimits.useCompactBuffer = true
             MusicVideoLimits.preloadEnabled = true
             MusicVideoLimits.skipAlignmentMeasure = true
-            MusicVideoLimits.visionOsDelayMs = 350L
-            MusicVideoLimits.preferredVideoMimeTypes = if (profile.preferH264) {
-                listOf(MimeTypes.VIDEO_H264, MimeTypes.VIDEO_VP9, MimeTypes.VIDEO_H265, MimeTypes.VIDEO_AV1)
-            } else {
-                listOf(MimeTypes.VIDEO_VP9, MimeTypes.VIDEO_H264, MimeTypes.VIDEO_H265, MimeTypes.VIDEO_AV1)
+            // Give primary clients enough time before racing visionOS so 4K/2K isn't downgraded.
+            MusicVideoLimits.visionOsDelayMs = 1_200L
+            // Prime MediaTek/MStar ~650ms OMX hardware pipeline so initial playback doesn't stall.
+            MusicVideoLimits.minBufferMs = 6_000
+            MusicVideoLimits.maxBufferMs = if (profile.tier == TvVideoTier.UHD_4K) 20_000 else 15_000
+            MusicVideoLimits.bufferForPlaybackMs = 750
+            MusicVideoLimits.bufferForPlaybackAfterRebufferMs = 1_500
+            MusicVideoLimits.readOnlyStreamDiskCache = true
+            MusicVideoLimits.preferredVideoMimeTypes = when {
+                profile.preferH264 -> listOf(
+                    MimeTypes.VIDEO_H264,
+                    MimeTypes.VIDEO_VP9,
+                    MimeTypes.VIDEO_H265,
+                    MimeTypes.VIDEO_AV1,
+                )
+                profile.hwAv1Supported -> listOf(
+                    MimeTypes.VIDEO_VP9,
+                    MimeTypes.VIDEO_AV1,
+                    MimeTypes.VIDEO_H264,
+                    MimeTypes.VIDEO_H265,
+                )
+                else -> listOf(
+                    MimeTypes.VIDEO_VP9,
+                    MimeTypes.VIDEO_H264,
+                    MimeTypes.VIDEO_H265,
+                    MimeTypes.VIDEO_AV1,
+                )
             }
             MusicVideoLimits.diskCacheBytes = if (lowRam) 24L * 1024 * 1024 else 48L * 1024 * 1024
             MusicVideoLimits.initialChunkBytes = 256L * 1024
             MusicVideoLimits.streamChunkBytes = if (lowRam) 512L * 1024 else 1L * 1024 * 1024
+            MusicVideoLimits.highResInitialChunkBytes = 512L * 1024
+            MusicVideoLimits.highResChunkBytes = 2L * 1024 * 1024
         }
     }
 }

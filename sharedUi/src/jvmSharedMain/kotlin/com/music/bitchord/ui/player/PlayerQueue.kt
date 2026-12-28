@@ -82,10 +82,12 @@ import androidx.compose.ui.Modifier
 import org.jetbrains.compose.resources.stringResource
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -197,27 +199,50 @@ internal fun Modifier.fadingEdges(
     topFadePx: DrawScope.() -> Float = { PLAYER_LIST_EDGE_FADE.toPx() },
 ): Modifier = this
     .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-    .drawWithContent {
+    .drawWithCache {
         val bottom = (size.height - bottomInset.toPx()).coerceAtLeast(0f)
-        clipRect(bottom = bottom) {
-            this@drawWithContent.drawContent()
-            val fade = PLAYER_LIST_EDGE_FADE.toPx()
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(Color.Transparent, Color.Black),
-                    startY = 0f,
-                    endY = topFadePx(),
-                ),
-                blendMode = BlendMode.DstIn,
-            )
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(Color.Black, Color.Transparent),
-                    startY = bottom - fade,
-                    endY = bottom,
-                ),
-                blendMode = BlendMode.DstIn,
-            )
+        val fade = PLAYER_LIST_EDGE_FADE.toPx()
+        val bottomBrush = Brush.verticalGradient(
+            colors = listOf(Color.Transparent, Color.Black),
+            startY = (bottom - fade).coerceAtLeast(0f),
+            endY = bottom,
+        )
+        var lastTopFade = -1f
+        var lastTopBrush: Brush? = null
+        onDrawWithContent {
+            clipRect(bottom = bottom) {
+                this@onDrawWithContent.drawContent()
+                val topFade = topFadePx().coerceAtLeast(0f)
+                if (topFade > 0.5f) {
+                    val topBrush = if (topFade == lastTopFade && lastTopBrush != null) {
+                        lastTopBrush!!
+                    } else {
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Black, Color.Transparent),
+                            startY = 0f,
+                            endY = topFade,
+                        ).also {
+                            lastTopFade = topFade
+                            lastTopBrush = it
+                        }
+                    }
+                    drawRect(
+                        brush = topBrush,
+                        topLeft = Offset.Zero,
+                        size = Size(size.width, topFade),
+                        blendMode = BlendMode.DstOut,
+                    )
+                }
+                if (fade > 0.5f && bottom > 0f) {
+                    val top = (bottom - fade).coerceAtLeast(0f)
+                    drawRect(
+                        brush = bottomBrush,
+                        topLeft = Offset(0f, top),
+                        size = Size(size.width, bottom - top),
+                        blendMode = BlendMode.DstOut,
+                    )
+                }
+            }
         }
     }
 

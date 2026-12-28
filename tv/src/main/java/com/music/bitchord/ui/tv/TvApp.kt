@@ -276,7 +276,7 @@ fun TvApp(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .tvCanvas(playerState.song?.thumbnailUrl),
+            .tvCanvas(playerState.song?.thumbnailUrl, enabled = !isNowPlayingOpen),
     ) {
         AnimatedContent(
             targetState = isRunningSetup,
@@ -401,7 +401,8 @@ fun TvApp(
  * Drawn behind everything in one pass; the tint animates in the draw phase.
  */
 @Composable
-private fun Modifier.tvCanvas(artworkUrl: String?): Modifier {
+private fun Modifier.tvCanvas(artworkUrl: String?, enabled: Boolean = true): Modifier {
+    if (!enabled) return this
     val palette = TvThemeColors.current
     val perf = LocalTvPerformance.current
     val flat = perf.reduceDynamicBlur

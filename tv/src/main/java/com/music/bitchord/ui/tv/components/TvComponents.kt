@@ -225,18 +225,29 @@ fun TvCard(
     val focused by interaction.collectIsFocusedAsState()
     val perf = LocalTvPerformance.current
     val staticFooter = perf.reduceDynamicBlur
+    val sampledColor = if (!staticFooter && perf.isLowRam) {
+        // Avoid synchronous GPU-to-CPU HARDWARE bitmap readbacks on low-RAM Mali GPUs.
+        rememberDominantCardColor(
+            artworkUrl = artworkUrl,
+            defaultColor = Color(0xFF2C2D31),
+            artworkPx = 240,
+        )
+    } else {
+        null
+    }
     var dominantColor by remember(artworkUrl, staticFooter) {
         mutableStateOf(
             if (staticFooter) Color(0xFF2C2D31)
             else artworkUrl?.let { cardColorCache.get(it) } ?: Color(0xFF2C2D31),
         )
     }
+    val effectiveColor = sampledColor ?: dominantColor
     val scope = rememberCoroutineScope()
     val footer = if (perf.reduceAnimation || staticFooter) {
         null
     } else {
         animateColorAsState(
-            targetValue = dominantColor,
+            targetValue = effectiveColor,
             animationSpec = tween(300),
             label = "cardFooter",
         )
@@ -258,7 +269,7 @@ fun TvCard(
                 .fillMaxWidth()
                 .tvLift(interaction, RoundedCornerShape(11.dp), focusedScale = 1.07f, elevation = 18.dp)
                 .tvClick(interaction, onLongClick = onLongClick, onClick = onClick)
-                .drawBehind { drawRect(footer?.value ?: dominantColor) },
+                .drawBehind { drawRect(footer?.value ?: effectiveColor) },
         ) {
             Box(
                 modifier = Modifier
@@ -269,7 +280,7 @@ fun TvCard(
                     url = artworkUrl,
                     shape = RectangleShape,
                     px = if (perf.isLowRam) 240 else 320,
-                    onImageLoaded = if (staticFooter) null else { img ->
+                    onImageLoaded = if (staticFooter || perf.isLowRam) null else { img ->
                         if (artworkUrl != null && cardColorCache.get(artworkUrl) == null) {
                             scope.launch(Dispatchers.Default) {
                                 runCatching { extractDominantColor(img) }.getOrNull()?.let { extracted ->

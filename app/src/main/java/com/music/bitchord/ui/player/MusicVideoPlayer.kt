@@ -123,15 +123,31 @@ object MusicVideoLimits {
     /** How long the usual picture ask gets before visionOS races it. */
     @Volatile var visionOsDelayMs: Long = 2_000L
 
-    /** Preferred video MIME order (e.g. H.264 first on low/medium TV boxes). */
+    /** Preferred video MIME order (e.g. VP9/AV1 first on 4K TV boxes, H.264 on weak boxes). */
     @Volatile var preferredVideoMimeTypes: List<String> = emptyList()
+
+    /** Whether hardware AV1 decoding is available on this device. */
+    @Volatile var hwAv1Supported: Boolean = false
 
     /** Bounded disk cache budget for TV video openings (0 disables). */
     @Volatile var diskCacheBytes: Long = 0L
 
+    /** Read cached head bytes during active streaming without thrashing eMMC with 1080p/4K writes. */
+    @Volatile var readOnlyStreamDiskCache: Boolean = false
+
+    /** Load-control priming durations (tuned upward on TV to match OMX decoder pipeline latency). */
+    @Volatile var minBufferMs: Int = 4_000
+    @Volatile var maxBufferMs: Int = 15_000
+    @Volatile var bufferForPlaybackMs: Int = 250
+    @Volatile var bufferForPlaybackAfterRebufferMs: Int = 750
+
     /** Initial/subsequent range chunk sizes for TV video fetching. */
     @Volatile var initialChunkBytes: Long = 1L * 1024 * 1024
     @Volatile var streamChunkBytes: Long = 1L * 1024 * 1024
+
+    /** Larger range chunks for >1080p (2K/4K) streams to avoid frequent HTTP Range opens. */
+    @Volatile var highResInitialChunkBytes: Long = 512L * 1024
+    @Volatile var highResChunkBytes: Long = 2L * 1024 * 1024
 }
 
 @OptIn(UnstableApi::class)
@@ -163,6 +179,11 @@ private object VideoDiskCache {
         return CacheDataSource.Factory()
             .setCache(active)
             .setUpstreamDataSourceFactory(upstream)
+            .apply {
+                if (MusicVideoLimits.readOnlyStreamDiskCache) {
+                    setCacheWriteDataSinkFactory(null)
+                }
+            }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     }
 }
@@ -210,6 +231,7 @@ object MusicVideoEngine {
     private var lastSeekAt = 0L
     private var seekStartedAt = 0L
     private var inSyncStreak = 0
+    private var nudgingSync = false
     @Volatile private var lastExtractUsedVisionOs = false
 
     /** How far ahead of the audio a seek is aimed: what the last one took to land. */
@@ -277,11 +299,22 @@ object MusicVideoEngine {
 
     private var prefs: android.content.SharedPreferences? = null
 
-    /** What the loaded stream was asked for, so a failed high one can step down once. */
+    /** What the loaded stream was asked for, so a failed high one can step down gradually. */
     private var loadedCap = 0
 
-    /** Videos whose held height wouldn't decode here, played at [AUTO_HEIGHT] instead. */
-    private val stepDown = HashSet<String>()
+    /** Next lower cap to try when a video fails to decode at a higher height (e.g. 2160 -> 1440 -> 1080 -> 720 -> 480). */
+    private val stepDownCap = HashMap<String, Int>()
+
+    /** Loads persisted quality prefs early (called from TvStartup) so Settings changes persist before any video plays. */
+    fun init(context: Context) {
+        val app = context.applicationContext
+        if (prefs == null) {
+            prefs = app.getSharedPreferences("music_video", Context.MODE_PRIVATE).also { stored ->
+                val held = stored.getInt(KEY_QUALITY, 0).takeIf { it > 0 }
+                _quality.value = _quality.value.copy(held = held)
+            }
+        }
+    }
 
     private val _playing = MutableStateFlow(false)
 
@@ -349,9 +382,12 @@ object MusicVideoEngine {
                     return
                 }
             }
-            // Above 1080p YouTube serves VP9 and AV1, which not every phone
-            // decodes: one more try on the H.264 ladder before giving up.
-            if (loadedCap > AUTO_HEIGHT && stepDown.add(id)) {
+            // Gradual step-down on decoder failure (e.g. 2160 -> 1440 -> 1080 -> 720 -> 480)
+            // before giving up on the video entirely.
+            val nextLower = STEP_DOWN_LADDER.firstOrNull { it < loadedCap }
+            if (nextLower != null && (stepDownCap[id] ?: Int.MAX_VALUE) > nextLower) {
+                stepDownCap[id] = nextLower
+                TrackLog.w(TAG, "video: stepping down from ${loadedCap}p to ${nextLower}p", about = id)
                 load(id)
                 return
             }
@@ -382,12 +418,7 @@ object MusicVideoEngine {
         surfaces += SurfaceEntry(view, priority)
         val app = view.context.applicationContext
         if (MusicVideoLimits.useCompactBuffer) VideoDiskCache.ensureAsync(app)
-        if (prefs == null) {
-            prefs = app.getSharedPreferences("music_video", Context.MODE_PRIVATE).also { stored ->
-                val held = stored.getInt(KEY_QUALITY, 0).takeIf { it > 0 }
-                _quality.value = _quality.value.copy(held = held)
-            }
-        }
+        init(app)
         val exo = ensurePlayer(app)
         if (top() === view) {
             _frameOn.value = null
@@ -448,15 +479,15 @@ object MusicVideoEngine {
                     },
                 )
                 setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                // Fast first frame (~250ms buffer), short back buffer, and no
-                // display mode/frame-rate switch for a picture following audio.
+                // Primed for the platform's decoder pipeline latency (TV OMX needs ~650-750ms)
+                // with no display mode/frame-rate switch for a picture following audio.
                 setLoadControl(
                     DefaultLoadControl.Builder()
                         .setBufferDurationsMs(
-                            /* minBufferMs = */ 4_000,
-                            /* maxBufferMs = */ 15_000,
-                            /* bufferForPlaybackMs = */ 250,
-                            /* bufferForPlaybackAfterRebufferMs = */ 750,
+                            /* minBufferMs = */ MusicVideoLimits.minBufferMs,
+                            /* maxBufferMs = */ MusicVideoLimits.maxBufferMs,
+                            /* bufferForPlaybackMs = */ MusicVideoLimits.bufferForPlaybackMs,
+                            /* bufferForPlaybackAfterRebufferMs = */ MusicVideoLimits.bufferForPlaybackAfterRebufferMs,
                         )
                         .setBackBuffer(2_000, false)
                         .setTargetBufferBytes(MusicVideoLimits.targetBufferBytes)
@@ -469,23 +500,41 @@ object MusicVideoEngine {
         .build()
         .apply {
             volume = 0f
-            trackSelectionParameters = trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-                .apply {
-                    val maxW = MusicVideoLimits.maxVideoWidth
-                    val maxH = MusicVideoLimits.maxVideoHeight
-                    if (maxW != null && maxH != null) setMaxVideoSize(maxW, maxH)
-                    MusicVideoLimits.maxVideoBitrate?.let(::setMaxVideoBitrate)
-                    MusicVideoLimits.maxVideoFrameRate?.let(::setMaxVideoFrameRate)
-                    val preferred = MusicVideoLimits.preferredVideoMimeTypes
-                    if (preferred.isNotEmpty()) {
-                        setPreferredVideoMimeTypes(*preferred.toTypedArray())
-                    }
-                }
-                .build()
+            applyTrackSelectionLimits(this, MusicVideoLimits.autoHeightCap ?: AUTO_HEIGHT)
             addListener(playerListener)
         }
         .also { player = it }
+
+    /**
+     * Applies ExoPlayer track-selector caps matching [targetHeight] so a user's
+     * manual 1440p/2160p choice or a 4K TV tier is never blocked by stale limits.
+     */
+    private fun applyTrackSelectionLimits(exo: ExoPlayer, targetHeight: Int) {
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+            .apply {
+                val minW = (targetHeight * 21) / 9
+                val limitW = MusicVideoLimits.maxVideoWidth
+                val limitH = MusicVideoLimits.maxVideoHeight
+                if (limitW != null && limitH != null) {
+                    setMaxVideoSize(maxOf(limitW, minW), maxOf(limitH, targetHeight))
+                } else {
+                    clearVideoSizeConstraints()
+                }
+                val bitrate = if (targetHeight > AUTO_HEIGHT) {
+                    Int.MAX_VALUE
+                } else {
+                    MusicVideoLimits.maxVideoBitrate ?: Int.MAX_VALUE
+                }
+                setMaxVideoBitrate(bitrate)
+                MusicVideoLimits.maxVideoFrameRate?.let(::setMaxVideoFrameRate)
+                val preferred = MusicVideoLimits.preferredVideoMimeTypes
+                if (preferred.isNotEmpty()) {
+                    setPreferredVideoMimeTypes(*preferred.toTypedArray())
+                }
+            }
+            .build()
+    }
 
     /** A paused decoder handed a new surface draws nothing until asked to. */
     private fun repaint() {
@@ -536,14 +585,15 @@ object MusicVideoEngine {
      * the web player's quality box. The playing video reloads at once, at the
      * moment the audio is at.
      */
-    fun setQuality(height: Int?) {
+    fun setQuality(height: Int?, context: Context? = null) {
+        if (context != null) init(context)
         prefs?.edit()?.apply {
             if (height == null) remove(KEY_QUALITY) else putInt(KEY_QUALITY, height)
         }?.apply()
         _quality.value = _quality.value.copy(held = height)
         val id = loadedId ?: return
         streams.entries.removeAll { it.key.first == id }
-        stepDown.remove(id)
+        stepDownCap.remove(id)
         load(id)
     }
 
@@ -657,15 +707,18 @@ object MusicVideoEngine {
         while (streams.size > MAX_CACHED_STREAMS) streams.remove(streams.keys.first())
     }
 
-    /** The height asked for: the held one, else what Auto opens at for this connection. */
+    /** The height asked for: the held one, else what Auto opens at for this device/connection. */
     private fun capFor(videoId: String): Int {
         val metered = AppSettings.meteredConnection.value == true
         val tierCap = MusicVideoLimits.autoHeightCap
-        val auto = (if (metered) METERED_HEIGHT else AUTO_HEIGHT).let { base ->
-            if (tierCap != null) minOf(base, tierCap) else base
+        val auto = if (tierCap != null) {
+            if (metered) minOf(METERED_HEIGHT, tierCap) else tierCap
+        } else {
+            if (metered) METERED_HEIGHT else AUTO_HEIGHT
         }
-        val held = _quality.value.held ?: return auto
-        return if (videoId in stepDown) minOf(held, AUTO_HEIGHT, tierCap ?: Int.MAX_VALUE) else held
+        val base = _quality.value.held ?: auto
+        val stepped = stepDownCap[videoId]
+        return if (stepped != null) minOf(base, stepped) else base
     }
 
     /** A refusal from googlevideo itself, as opposed to a decoder or network failure. */
@@ -724,10 +777,10 @@ object MusicVideoEngine {
         if (skip.any { it.startsWith(InnerTubeXResolver.VISIONOS_CLIENT) }) {
             return@coroutineScope usual.await().getOrThrow()
         }
-        val delayMs = if (Innertube.cookie.isNullOrBlank() || lastExtractUsedVisionOs) {
-            0L
-        } else {
-            MusicVideoLimits.visionOsDelayMs
+        val delayMs = when {
+            cap > AUTO_HEIGHT -> MusicVideoLimits.visionOsDelayMs
+            Innertube.cookie.isNullOrBlank() || lastExtractUsedVisionOs -> 0L
+            else -> MusicVideoLimits.visionOsDelayMs
         }
         val early = if (delayMs <= 0L) null else withTimeoutOrNull(delayMs) { usual.await() }
         // Found, or found there is none: either way the usual answer stands.
@@ -766,9 +819,20 @@ object MusicVideoEngine {
         // The usual ask failed, or visionOS answered first.
         val found = vision.await().getOrNull()
         if (found != null) {
+            // If visionOS won with a lower resolution than requested while the primary
+            // ask is still running, give the primary ask a brief grace window for 2K/4K.
+            if (early == null && found.height < cap) {
+                val better = withTimeoutOrNull(VISIONOS_UPGRADE_GRACE_MS) { usual.await() }
+                    ?.getOrNull()
+                if (better != null && better.height > found.height) {
+                    lastExtractUsedVisionOs = false
+                    TrackLog.d(TAG, "video: primary delivered ${better.height}p over visionOS ${found.height}p", about = videoId)
+                    return@coroutineScope better
+                }
+            }
             usual.cancel()
             lastExtractUsedVisionOs = true
-            TrackLog.d(TAG, "video: visionOS found the picture", about = videoId)
+            TrackLog.d(TAG, "video: visionOS found the picture (${found.height}p)", about = videoId)
             return@coroutineScope found
         }
         // visionOS had nothing: the usual ask's answer is the one to act on.
@@ -816,11 +880,17 @@ object MusicVideoEngine {
         prefetchJob?.cancel()
         prefetchJob = null
         inSyncStreak = 0
+        nudgingSync = false
+        val sameVideo = loadedId == videoId
         loadedId = videoId
         loadedProfile = null
         _shownVideoId.value = null
         _frameOn.value = null
-        _quality.value = _quality.value.copy(heights = emptyList(), activeHeight = null)
+        if (!sameVideo) {
+            _quality.value = _quality.value.copy(heights = emptyList(), activeHeight = null)
+        } else {
+            _quality.value = _quality.value.copy(activeHeight = null)
+        }
         val cap = capFor(videoId)
         loadedCap = cap
         loadJob = scope.launch {
@@ -867,14 +937,18 @@ object MusicVideoEngine {
                 return@launch
             }
             val exo = player ?: return@launch
+            applyTrackSelectionLimits(exo, maxOf(cap, stream.height))
             val upstream = OkHttpDataSource.Factory(Http.client)
                 .setDefaultRequestProperties(stream.headers)
             val chunked = if (MusicVideoLimits.useCompactBuffer) {
+                val isHighRes = cap > AUTO_HEIGHT || stream.height > AUTO_HEIGHT
+                val streamChunk = if (isHighRes) MusicVideoLimits.highResChunkBytes else MusicVideoLimits.streamChunkBytes
+                val initChunk = if (isHighRes) MusicVideoLimits.highResInitialChunkBytes else MusicVideoLimits.initialChunkBytes
                 VideoDiskCache.wrap(
                     ChunkedDataSource.Factory(
                         upstream,
-                        MusicVideoLimits.streamChunkBytes,
-                        MusicVideoLimits.initialChunkBytes,
+                        streamChunk,
+                        initChunk,
                     ),
                 )
             } else {
@@ -929,6 +1003,7 @@ object MusicVideoEngine {
         prefetchJob?.cancel()
         prefetchJob = null
         inSyncStreak = 0
+        nudgingSync = false
         loadedId = null
         loadedProfile = null
         _shownVideoId.value = null
@@ -944,10 +1019,16 @@ object MusicVideoEngine {
     private fun startSync() {
         if (syncJob?.isActive == true) return
         inSyncStreak = 0
+        nudgingSync = false
         syncJob = scope.launch {
             while (isActive) {
                 sync()
-                delay(if (inSyncStreak >= 4) 500L else SYNC_EVERY_MS)
+                val interval = when {
+                    MusicVideoLimits.useCompactBuffer && inSyncStreak >= 3 -> 600L
+                    inSyncStreak >= 4 -> 500L
+                    else -> SYNC_EVERY_MS
+                }
+                delay(interval)
             }
         }
     }
@@ -962,6 +1043,7 @@ object MusicVideoEngine {
         val now = System.currentTimeMillis()
         if (!audio.isPlaying) {
             inSyncStreak = 0
+            nudgingSync = false
             exo.playWhenReady = false
             setSpeed(exo, speed)
             // Paused: the exact frame, so a scrub shows where it lands.
@@ -971,16 +1053,37 @@ object MusicVideoEngine {
         exo.playWhenReady = true
         if (exo.playbackState == Player.STATE_BUFFERING) {
             inSyncStreak = 0
+            nudgingSync = false
             return
         }
         val drift = exo.currentPosition - audioPos
         // Compact (TV) decoders pay seconds per seek to a keyframe off a slow
         // network/storage; tolerate more drift and seek less often there.
-        val driftLimit = if (MusicVideoLimits.useCompactBuffer) 800L else SEEK_DRIFT_MS
+        val driftLimit = if (MusicVideoLimits.useCompactBuffer) 850L else SEEK_DRIFT_MS
         val cooldown = if (MusicVideoLimits.useCompactBuffer) 2_500L else SEEK_COOLDOWN_MS
         if (abs(drift) > driftLimit) {
             inSyncStreak = 0
+            nudgingSync = false
             if (now - lastSeekAt > cooldown) seek(exo, audioPos + seekLeadMs)
+            return
+        }
+        if (MusicVideoLimits.useCompactBuffer) {
+            // Hysteresis dead-zone prevents constant ±speed tweaks that cause
+            // frame drops/duplicates on high-latency TV OMX decoders.
+            val absDrift = abs(drift)
+            if (nudgingSync) {
+                if (absDrift <= 35L) nudgingSync = false
+            } else if (absDrift > 85L) {
+                nudgingSync = true
+            }
+            if (!nudgingSync) {
+                inSyncStreak++
+                setSpeed(exo, speed)
+            } else {
+                inSyncStreak = 0
+                val nudge = (-drift / 2000f).coerceIn(-0.04f, 0.04f)
+                setSpeed(exo, speed * (1f + nudge))
+            }
             return
         }
         if (abs(drift) < 40L) {
@@ -1035,11 +1138,14 @@ object MusicVideoEngine {
      * age gate, which NewPipe can't pass signed out, nor a network failure,
      * which would fail NewPipe the same way.
      */
-    /**
-     * How long the usual picture ask has before visionOS starts beside it.
-     * A working one answers in well under a second, PO token included.
-     */
+    /** How long the usual picture ask has before visionOS starts beside it. */
     private const val VISIONOS_DELAY_MS = 2_000L
+
+    /** Extra time given to the primary client when visionOS answered first below the requested cap. */
+    private const val VISIONOS_UPGRADE_GRACE_MS = 1_500L
+
+    /** Step-down rungs tried when a higher resolution fails to decode on this hardware. */
+    private val STEP_DOWN_LADDER = listOf(1440, 1080, 720, 480)
 
     private val NEWPIPE_REASONS = setOf(
         StreamResolveException.Reason.UNAVAILABLE,
@@ -1081,26 +1187,28 @@ internal fun AndroidMusicVideo(
     val frameOn by MusicVideoEngine.frameOn.collectAsStateWithLifecycle()
     val aspect by MusicVideoEngine.aspect.collectAsStateWithLifecycle()
     val rendered = view != null && frameOn === view && shown == videoId
-    val playing by MusicVideoEngine.playing.collectAsStateWithLifecycle()
 
-    // A video being watched keeps the screen awake, as any video player does —
-    // only while it plays, and only on the surface its frames are reaching.
-    val awake = rendered && playing
-    LaunchedEffect(view, awake) { view?.keepScreenOn = awake }
+    // SurfaceView fullscreen callers (TV) already manage keepScreenOn at the screen
+    // level and never alpha-fade, so skip collecting playing / running animateFloatAsState.
+    if (!useSurfaceView) {
+        val playing by MusicVideoEngine.playing.collectAsStateWithLifecycle()
+        val awake = rendered && playing
+        LaunchedEffect(view, awake) { view?.keepScreenOn = awake }
+    }
 
     val report by rememberUpdatedState(onRenderedChanged)
     LaunchedEffect(rendered) { report(rendered) }
     DisposableEffect(Unit) { onDispose { report(false) } }
 
-    val alpha by animateFloatAsState(
-        targetValue = if (rendered) 1f else 0f,
-        animationSpec = if (instantReveal || useSurfaceView) {
-            androidx.compose.animation.core.snap()
-        } else {
-            tween(durationMillis = 320)
-        },
-        label = "musicVideoAlpha",
-    )
+    val alpha = if (instantReveal || useSurfaceView) {
+        if (rendered) 1f else 0f
+    } else {
+        animateFloatAsState(
+            targetValue = if (rendered) 1f else 0f,
+            animationSpec = tween(durationMillis = 320),
+            label = "musicVideoAlpha",
+        ).value
+    }
 
     Box(modifier.clipToBounds(), contentAlignment = Alignment.Center) {
         AndroidView(

@@ -1022,10 +1022,11 @@ fun TvActivityIndicator(
     modifier: Modifier = Modifier,
     size: Dp = 24.dp,
     color: Color = Color.White,
+    animateWhenReducedMotion: Boolean = false,
 ) {
     val visible = LocalTvScreenVisible.current
     val reduceAnimation = LocalTvPerformance.current.reduceAnimation
-    val step = if (visible && !reduceAnimation) {
+    val step = if (visible && (!reduceAnimation || animateWhenReducedMotion)) {
         val transition = rememberInfiniteTransition(label = "tvSpinner")
         transition.animateFloat(
             initialValue = 0f,

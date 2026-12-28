@@ -1,31 +1,33 @@
 package com.music.bitchord.ui.tv
 
+import android.app.ActivityManager
 import android.content.Context
 import android.media.MediaCodecList
-import android.media.MediaFormat
 import android.os.Build
 import androidx.media3.common.MimeTypes
 
 /** How much music-video picture this hardware can decode without falling behind. */
-enum class TvVideoTier { LOW, MEDIUM, HIGH }
+enum class TvVideoTier { LOW, MEDIUM, HIGH, UHD_4K }
 
 /**
  * The video caps for this TV, probed once at startup from its actual hardware
  * decoders. `ActivityManager.isLowRamDevice` alone misses the common TV case:
- * a box that reports enough RAM but has no 1080p hardware decoder (or only a
- * slow software one), which then decodes 1080p VP9 at a crawl. The tier is
- * chosen from what the decoders advertise, so a capable stick still gets
- * 1080p while a weak box opens at a height it can actually sustain.
+ * a box with 1.75–3 GB RAM that carries full 4K60 VP9/AV1 hardware decoders
+ * (or conversely a box with enough RAM but no 1080p hardware decoder). The tier
+ * is chosen from what the hardware decoders advertise, so a 4K TV plays 4K
+ * while a weak box stays at a height it can actually sustain.
  */
 data class TvVideoProfile(
     val tier: TvVideoTier,
     val autoHeightCap: Int,
     val maxWidth: Int,
     val maxHeight: Int,
-    val maxBitrate: Int,
+    val maxBitrate: Int?,
     val maxFrameRate: Int,
     val targetBufferBytes: Int,
-    val preferH264: Boolean = tier != TvVideoTier.HIGH,
+    val preferH264: Boolean = tier == TvVideoTier.LOW || tier == TvVideoTier.MEDIUM,
+    val hwVp9Supported: Boolean = false,
+    val hwAv1Supported: Boolean = false,
 ) {
     companion object {
         @Volatile
@@ -37,7 +39,7 @@ data class TvVideoProfile(
                 autoHeightCap = 480,
                 maxWidth = 854,
                 maxHeight = 480,
-                maxBitrate = 1_200_000,
+                maxBitrate = 2_000_000,
                 maxFrameRate = 30,
                 targetBufferBytes = 4 * 1024 * 1024,
                 preferH264 = true,
@@ -47,8 +49,8 @@ data class TvVideoProfile(
                 autoHeightCap = 720,
                 maxWidth = 1280,
                 maxHeight = 720,
-                maxBitrate = 2_500_000,
-                maxFrameRate = 30,
+                maxBitrate = 5_000_000,
+                maxFrameRate = 60,
                 targetBufferBytes = 8 * 1024 * 1024,
                 preferH264 = true,
             )
@@ -57,17 +59,40 @@ data class TvVideoProfile(
                 autoHeightCap = 1080,
                 maxWidth = 1920,
                 maxHeight = 1080,
-                maxBitrate = 6_000_000,
+                maxBitrate = 15_000_000,
                 maxFrameRate = 60,
                 targetBufferBytes = 16 * 1024 * 1024,
                 preferH264 = false,
             )
+            TvVideoTier.UHD_4K -> TvVideoProfile(
+                tier = tier,
+                autoHeightCap = 2160,
+                maxWidth = 4096,
+                maxHeight = 2160,
+                maxBitrate = null,
+                maxFrameRate = 60,
+                targetBufferBytes = 24 * 1024 * 1024,
+                preferH264 = false,
+                hwVp9Supported = true,
+            )
         }
 
-        /** Pure tier decision, separated from the probe for testing. */
-        fun tierFor(isLowRam: Boolean, can720: Boolean, can1080: Boolean): TvVideoTier = when {
-            isLowRam || !can720 -> TvVideoTier.LOW
+        /**
+         * Pure tier decision, separated from the probe for testing.
+         * Decoupled from 2–3 GB TV RAM classification: true Android Go /
+         * severe low-RAM only caps down when 1080p hardware decode is absent,
+         * and 4K hardware VP9/AV1 decode unlocks [TvVideoTier.UHD_4K].
+         */
+        fun tierFor(
+            isActivityLowRam: Boolean,
+            can720: Boolean,
+            can1080: Boolean,
+            can2160: Boolean = false,
+        ): TvVideoTier = when {
+            isActivityLowRam && !can1080 -> TvVideoTier.LOW
+            !can720 -> TvVideoTier.LOW
             !can1080 -> TvVideoTier.MEDIUM
+            can2160 -> TvVideoTier.UHD_4K
             else -> TvVideoTier.HIGH
         }
 
@@ -85,39 +110,72 @@ data class TvVideoProfile(
             val av1_1080 = can720 && decoderSupportsCodec(MimeTypes.VIDEO_AV1, 1920, 1080)
             val can1080 = h264_1080 || h265_1080 || vp9_1080 || av1_1080
 
-            val tier = tierFor(DeviceType.isLowRam(context), can720, can1080)
-            // Prefer H.264 on LOW/MEDIUM tiers or whenever 1080p HW VP9 is absent while H.264 is present.
-            val preferH264 = tier != TvVideoTier.HIGH || (!vp9_1080 && h264_1080)
-            val profile = forTier(tier).copy(preferH264 = preferH264)
+            // YouTube serves 4K in VP9 and AV1 only (not H.264).
+            val vp9_2160 = can1080 && decoderSupportsCodec(MimeTypes.VIDEO_VP9, 3840, 2160)
+            val av1_2160 = can1080 && decoderSupportsCodec(MimeTypes.VIDEO_AV1, 3840, 2160)
+            val can2160 = vp9_2160 || av1_2160
+
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            val totalMb = if (am != null) memInfo.totalMem / (1024L * 1024L) else 4096L
+            val isSevereLowRam = (am?.isLowRamDevice == true) || totalMb < 1400L
+
+            val tier = tierFor(
+                isActivityLowRam = isSevereLowRam,
+                can720 = can720,
+                can1080 = can1080,
+                can2160 = can2160,
+            )
+            val hwVp9 = vp9_1080 || vp9_2160
+            val hwAv1 = av1_1080 || av1_2160
+            // Prefer H.264 on LOW/MEDIUM tiers or whenever 1080p+ HW VP9/AV1 is absent while H.264 is present.
+            val preferH264 = (tier == TvVideoTier.LOW || tier == TvVideoTier.MEDIUM) ||
+                (!hwVp9 && !hwAv1 && h264_1080)
+            val lowRamUi = DeviceType.isLowRam(context)
+            val base = forTier(tier)
+            val bufferBytes = when {
+                tier == TvVideoTier.UHD_4K && lowRamUi -> 20 * 1024 * 1024
+                tier == TvVideoTier.UHD_4K -> 32 * 1024 * 1024
+                else -> base.targetBufferBytes
+            }
+            val profile = base.copy(
+                targetBufferBytes = bufferBytes,
+                preferH264 = preferH264,
+                hwVp9Supported = hwVp9,
+                hwAv1Supported = hwAv1,
+            )
             cached = profile
             return profile
         }
 
         /**
-         * Whether any hardware decoder on this device advertises [mime] at
-         * this size. Software decoders are ignored on purpose: the tier is
-         * about sustained hardware decode, and a software 1080p decoder is
-         * exactly the slow path being avoided.
+         * Whether any non-secure hardware decoder on this device advertises
+         * [mime] at this size. Iterates all [MediaCodecList.codecInfos] so a
+         * software decoder listed first never masks a capable hardware codec.
          */
         private fun decoderSupportsCodec(mime: String, width: Int, height: Int): Boolean {
             return try {
                 val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-                val format = MediaFormat.createVideoFormat(mime, width, height)
-                val decoder = list.findDecoderForFormat(format) ?: return false
-                // Platform software decoders carry these names; they are
-                // the slow path this tiering exists to avoid.
-                if (decoder.startsWith("OMX.google") || decoder.startsWith("c2.android")) {
-                    return false
+                for (info in list.codecInfos) {
+                    if (info.isEncoder) continue
+                    val name = info.name
+                    if (name.startsWith("OMX.google", ignoreCase = true) ||
+                        name.startsWith("c2.android", ignoreCase = true)
+                    ) continue
+                    if (name.endsWith(".secure", ignoreCase = true)) continue
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) {
+                        continue
+                    }
+                    val supportsMime = info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                    if (!supportsMime) continue
+                    val supported = runCatching {
+                        info.getCapabilitiesForType(mime).videoCapabilities?.isSizeSupported(width, height) == true
+                    }.getOrDefault(false)
+                    if (supported) return true
                 }
-                val info = list.codecInfos.firstOrNull { it.name == decoder } ?: return false
-                if (info.isEncoder) return false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated) {
-                    return false
-                }
-                runCatching {
-                    info.getCapabilitiesForType(mime).videoCapabilities?.isSizeSupported(width, height) == true
-                }.getOrDefault(false)
-            } catch (e: Exception) {
+                false
+            } catch (_: Exception) {
                 false
             }
         }

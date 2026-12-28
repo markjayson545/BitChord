@@ -9,7 +9,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -20,6 +23,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.LocalTvScreenVisible
+import kotlinx.coroutines.delay
 
 /**
  * Animated mini 3-bar equalizer indicator that displays next to the active playing song title,
@@ -36,21 +40,36 @@ fun TvMiniEqualizer(
 ) {
     val perf = LocalTvPerformance.current
     val animate = isPlaying && LocalTvScreenVisible.current && !perf.reduceAnimation
+    val lowPower = perf.isLowRam || perf.isLowTier
 
-    // Single infinite transition driving all 3 bars via phase offsets.
-    val phase: State<Float>? = if (animate) {
-        val transition = rememberInfiniteTransition(label = "miniEqTransition")
-        transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * Math.PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 900, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "phase",
-        )
-    } else {
-        null
+    // Single infinite transition on standard TVs; ~15 fps loop on low-RAM/low-tier TVs
+    // so idle browse screens do not keep the GPU saturated at 60 Hz.
+    val phase: State<Float>? = when {
+        !animate -> null
+        lowPower -> {
+            val state = remember { mutableFloatStateOf(0f) }
+            LaunchedEffect(animate) {
+                val twoPi = (2.0 * Math.PI).toFloat()
+                val step = twoPi * 66f / 900f
+                while (true) {
+                    delay(66L)
+                    state.floatValue = (state.floatValue + step) % twoPi
+                }
+            }
+            state
+        }
+        else -> {
+            val transition = rememberInfiniteTransition(label = "miniEqTransition")
+            transition.animateFloat(
+                initialValue = 0f,
+                targetValue = (2.0 * Math.PI).toFloat(),
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 900, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "phase",
+            )
+        }
     }
 
     val totalWidth = barWidth * 3 + barSpacing * 2

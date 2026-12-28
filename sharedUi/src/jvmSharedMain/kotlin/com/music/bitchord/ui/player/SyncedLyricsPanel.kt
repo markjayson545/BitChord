@@ -22,6 +22,8 @@ fun SyncedLyricsPanel(
     centerFocus: Boolean = false,
     /** Disables per-row RenderEffect blur (e.g. while TV motion artwork is active). */
     suppressBlur: Boolean = false,
+    /** Skips offscreen FBO layers and word-rise replays for low-RAM TV GPUs. */
+    lightweightMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     LyricsPanel(
@@ -36,6 +38,7 @@ fun SyncedLyricsPanel(
         onHideControls = {},
         centerFocus = centerFocus,
         suppressBlur = suppressBlur,
+        lightweightMode = lightweightMode,
         modifier = modifier,
     )
 }
