@@ -4,9 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import java.text.Normalizer
 import java.util.Locale
-import kotlin.math.abs
 
 /**
  * lrc.red — Apple Music TTML, per-syllable, filed by ISRC.
@@ -50,113 +48,89 @@ object LrcRed {
      * shares the download with [BiniLyrics], which wants the very same file.
      */
     suspend fun lyrics(
+        query: LyricsQuery,
+        isrc: String? = null,
+        get: suspend (String) -> String? = { lyricsGet(it) },
+    ): List<LyricLine>? = withContext(Dispatchers.IO) {
+        val known = isrc?.let(::documentUrl)
+        if (known != null) document(known, durationMs = 0L, get)?.let { return@withContext it }
+
+        // A known recording lrc.red doesn't have — a local file's tag naming a
+        // release it never indexed — still gets a search: the same song is
+        // often catalogued under a sibling release's code.
+        val hit = search(query) ?: return@withContext null
+        val found = hit.isrc?.let(::documentUrl)?.takeIf { it != known } ?: return@withContext null
+        document(found, durationMs = query.durationMs, get)
+    }
+
+    suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
-    ): List<LyricLine>? = withContext(Dispatchers.IO) {
-        val known = isrc?.let(::documentUrl)
-        if (known != null) document(known, get)?.let { return@withContext it }
+    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, durationMs = durationMs), isrc, get)
 
-        // A known recording lrc.red doesn't have — a local file's tag naming a
-        // release it never indexed — still gets a search: the same song is
-        // often catalogued under a sibling release's code.
-        val hit = search(title, artist, durationMs) ?: return@withContext null
-        val found = hit.isrc?.let(::documentUrl)?.takeIf { it != known } ?: return@withContext null
-        document(found, get)
+    private suspend fun document(
+        url: String,
+        durationMs: Long,
+        get: suspend (String) -> String?,
+    ): List<LyricLine>? {
+        val ttml = get(url) ?: return null
+        val parsed = TtmlLyrics.parseDocument(ttml)
+        if (parsed.lines.isEmpty()) return null
+        if (!LyricsMatch.matchesBodyDuration(parsed.bodyDurationMs, durationMs)) return null
+        return parsed.lines
     }
 
-    private suspend fun document(url: String, get: suspend (String) -> String?): List<LyricLine>? =
-        get(url)?.let(TtmlLyrics::parse)?.takeIf { it.isNotEmpty() }
+    private fun search(query: LyricsQuery): Hit? {
+        val queries = buildList {
+            add("${query.strippedTitle} ${query.fullArtist}".trim())
+            if (query.uploadCleanedTitle != query.strippedTitle) {
+                add("${query.uploadCleanedTitle} ${query.searchArtist}".trim())
+            }
+        }.filter { it.isNotBlank() }.distinct()
 
-    private fun search(title: String, artist: String, durationMs: Long): Hit? {
-        val url = "${BASE}search.json".toHttpUrl().newBuilder()
-            .addQueryParameter("q", "$title $artist".trim())
-            .build()
-        val body = lyricsGet(url.toString()) ?: return null
-        val hits = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()?.hits
-            ?: return null
-        return best(hits, title, artist, durationMs)
+        for (q in queries) {
+            val url = "${BASE}search.json".toHttpUrl().newBuilder()
+                .addQueryParameter("q", q)
+                .build()
+            val body = lyricsGet(url.toString()) ?: continue
+            val hits = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()?.hits
+                ?: continue
+            best(hits, query.rawTitle, query.searchArtist, query.durationMs, query.album)?.let { return it }
+        }
+        return null
     }
 
     /**
      * The hit that is this recording, or null if none of them is sure to be.
      *
-     * A miss here is recoverable — the sources behind this one get their turn —
-     * and the wrong words scrolling in time with the right song is not, so
-     * every test is a requirement rather than a score:
-     *
-     *  - the title, outside its brackets and any " - " suffix, is the same;
-     *  - the words in those brackets that name a different recording
-     *    ([VERSION_WORDS]: live, remix, acoustic…) are the same on both
-     *    sides — "Remastered" and "From 'Aashiqui 2'" don't count;
-     *  - at least one credited artist is shared;
-     *  - the length is within [DURATION_TOLERANCE_SECONDS], when both are known.
-     *
-     * Of the hits that pass, the closest in length wins, and the search's own
-     * rank breaks a tie.
+     * Delegates to [LyricsMatch.pickBest] so title core, distinct edition
+     * qualifiers, bidirectional featured artists, and duration tolerance are
+     * enforced consistently across every provider.
      */
-    fun best(hits: List<Hit>, title: String, artist: String, durationMs: Long): Hit? {
-        val wantedTitle = coreOf(title)
-        val wantedVersion = versionOf(title)
-        val wantedArtists = artistsOf(artist)
-        val seconds = durationMs / 1000.0
-
-        fun distance(hit: Hit): Double =
-            if (durationMs > 0 && hit.duration != null) abs(hit.duration - seconds) else 0.0
-
-        return hits
-            .filter { hit ->
-                val name = hit.title ?: return@filter false
-                hit.isrc?.let(::documentUrl) != null &&
-                    coreOf(name) == wantedTitle &&
-                    versionOf(name) == wantedVersion &&
-                    (wantedArtists.isEmpty() || artistsOf(hit.artist.orEmpty()).any { it in wantedArtists }) &&
-                    distance(hit) <= DURATION_TOLERANCE_SECONDS
-            }
-            .minByOrNull(::distance)
+    fun best(
+        hits: List<Hit>,
+        title: String,
+        artist: String,
+        durationMs: Long,
+        album: String? = null,
+    ): Hit? = LyricsMatch.pickBest(
+        items = hits.filter { it.isrc?.let(::documentUrl) != null },
+        wantedTitle = title,
+        wantedArtist = artist,
+        durationMs = durationMs,
+        album = album,
+        durationToleranceSec = DURATION_TOLERANCE_SECONDS,
+    ) { hit ->
+        LyricsMatch.Candidate(
+            title = hit.title,
+            artist = hit.artist,
+            album = hit.album,
+            durationSec = hit.duration,
+        )
     }
-
-    /** "Song (Live) - 2011 Remaster" → "song". */
-    private fun coreOf(title: String): String =
-        normalized(title.replace(BRACKETED, " ").substringBefore(" - "))
-            .ifEmpty { normalized(title) }
-
-    /** The version words in the parts [coreOf] throws away. */
-    private fun versionOf(title: String): Set<String> {
-        val extras = BRACKETED.findAll(title).joinToString(" ") { it.value } +
-            " " + title.substringAfter(" - ", "")
-        return normalized(extras).split(' ').filter { it in VERSION_WORDS }.toSet()
-    }
-
-    private fun artistsOf(artist: String): Set<String> =
-        artist.split(ARTIST_SEPARATORS).map(::normalized).filter { it.isNotEmpty() }.toSet()
-
-    /** Lower case, accents off ("ROSÉ" is "rose"), and only letters and digits. */
-    private fun normalized(value: String): String =
-        Normalizer.normalize(value, Normalizer.Form.NFD)
-            .replace(COMBINING_MARKS, "")
-            .lowercase(Locale.ROOT)
-            .map { if (it.isLetterOrDigit()) it else ' ' }
-            .joinToString("")
-            .replace(WHITESPACE, " ")
-            .trim()
-
-    private val BRACKETED = Regex("""[(\[][^)\]]*[)\]]""")
-    private val COMBINING_MARKS = Regex("""\p{Mn}+""")
-    private val WHITESPACE = Regex("""\s+""")
-    private val ARTIST_SEPARATORS = Regex(
-        """\s*(?:,|&|;|/|\s+and\s+|\s+x\s+|\s+with\s+|\s+feat\.?\s+|\s+ft\.?\s+)\s*""",
-        RegexOption.IGNORE_CASE,
-    )
-
-    /** Bracket words that make it a different recording, not a different label. */
-    private val VERSION_WORDS = setOf(
-        "live", "remix", "remixed", "mix", "acoustic", "unplugged", "instrumental",
-        "karaoke", "cappella", "acapella", "demo", "edit", "version", "cover",
-        "sped", "slowed", "reverb", "nightcore", "lofi", "orchestral", "extended",
-    )
 
     @Serializable
     data class Response(

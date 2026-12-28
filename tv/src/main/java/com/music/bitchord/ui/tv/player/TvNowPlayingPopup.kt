@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -47,10 +48,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.music.bitchord.data.lyrics.LyricLine
+import com.music.bitchord.data.lyrics.YouTubeVideoCaptions
+import com.music.bitchord.data.model.durationMillis
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.playback.PlayerState
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.player.KaraokeStatus
+import com.music.bitchord.ui.player.MusicVideoEngine
 import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.components.TvArtwork
 import com.music.bitchord.ui.tv.components.TvMiniEqualizer
@@ -81,27 +87,43 @@ fun TvNowPlayingPopup(
     val karaokeEnabled by AppSettings.karaokeEnabled.collectAsStateWithLifecycle()
     val karaokeMix by AppSettings.karaokeMix.collectAsStateWithLifecycle()
     val karaokeStatus by AppSettings.karaokeStatus.collectAsStateWithLifecycle()
+    val unavailableVideoIds by MusicVideoEngine.unavailableVideoIds.collectAsStateWithLifecycle()
 
     val isPlaying = playerState.isPlaying
     val position = playerState.position
     val durationMs = playerState.durationMs
 
-    // Keep lyrics fresh when songs advance while the user is browsing.
-    LaunchedEffect(song.videoId, durationMs) {
-        viewModel.loadLyrics(
-            videoId = song.videoId,
-            title = song.title,
-            artist = song.artist,
-            durationMs = durationMs.coerceAtLeast(0L),
-            album = song.albumName,
-        )
+    val isVideoPlaying = song.isVideo &&
+        MusicOnlyPlayback.showsPicture(song.videoId) &&
+        song.videoId !in unavailableVideoIds
+    var videoCaptions by remember(song.videoId) { mutableStateOf<List<LyricLine>?>(null) }
+
+    LaunchedEffect(song.videoId, isVideoPlaying) {
+        if (isVideoPlaying) {
+            videoCaptions = YouTubeVideoCaptions.captions(song.videoId)
+        }
     }
 
+    // Keep lyrics fresh when audio tracks advance while the user is browsing.
+    LaunchedEffect(song.videoId, song.isVideo, durationMs, isVideoPlaying) {
+        if (!isVideoPlaying) {
+            viewModel.loadLyrics(
+                videoId = song.videoId,
+                title = song.title,
+                artist = song.artist,
+                durationMs = durationMs.takeIf { it > 0L } ?: song.durationMillis(),
+                album = song.albumName,
+                isVideo = song.isVideo,
+            )
+        }
+    }
+
+    val tickIntervalMs = if (perf.isLowRam) 500L else 200L
     // Lifecycle-gated playhead clock that stops completely when paused or backgrounded.
     var livePosMs by remember(song.videoId, position.positionMs) {
         mutableLongStateOf(position.positionMs.coerceAtLeast(0L))
     }
-    LaunchedEffect(isPlaying, position, durationMs, lifecycleOwner) {
+    LaunchedEffect(isPlaying, position, durationMs, lifecycleOwner, tickIntervalMs) {
         if (!isPlaying || !position.advancing || position.sampledAtNanos == 0L) {
             livePosMs = position.positionMs.coerceAtLeast(0L)
             return@LaunchedEffect
@@ -112,35 +134,39 @@ fun TvNowPlayingPopup(
                 val next = (position.positionMs + carried.coerceAtLeast(0L))
                     .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
                 livePosMs = next
-                delay(200L)
+                delay(tickIntervalMs)
             }
         }
     }
 
-    val lyricLines = if (syncedLyrics) lyrics.orEmpty() else emptyList()
-    val activeIdx = if (lyricLines.isNotEmpty()) {
-        lyricLines.indexOfLast { it.timeMs <= livePosMs }
-    } else {
-        -1
+    val lyricLines = if (syncedLyrics && !isVideoPlaying) lyrics.orEmpty() else emptyList()
+    val activeIdx by remember(lyricLines) {
+        androidx.compose.runtime.derivedStateOf {
+            if (lyricLines.isNotEmpty()) lyricLines.indexOfLast { it.timeMs <= livePosMs } else -1
+        }
     }
     val currentText = when {
+        isVideoPlaying -> if (syncedLyrics) activeVideoCaptionAt(videoCaptions.orEmpty(), livePosMs) else null
         lyricLines.isEmpty() -> null
         activeIdx < 0 -> lyricLines.firstOrNull { !it.isGap }?.text
         lyricLines[activeIdx].isGap -> "♪ ♪ ♪"
         else -> lyricLines[activeIdx].text
     }
-    val nextText = if (lyricLines.isNotEmpty()) {
+    val nextText = if (!isVideoPlaying && lyricLines.isNotEmpty()) {
         val searchFrom = if (activeIdx < 0) 1 else activeIdx + 1
-        lyricLines.drop(searchFrom).firstOrNull { !it.isGap }?.text
+        var found: String? = null
+        for (i in searchFrom until lyricLines.size) {
+            val line = lyricLines[i]
+            if (!line.isGap) {
+                found = line.text
+                break
+            }
+        }
+        found
     } else {
         null
     }
 
-    val progressFraction = if (durationMs > 0L) {
-        (livePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
     val shape = RoundedCornerShape(16.dp)
 
     Column(
@@ -224,6 +250,11 @@ fun TvNowPlayingPopup(
                 .fillMaxWidth()
                 .height(2.5.dp)
                 .drawBehind {
+                    val progressFraction = if (durationMs > 0L) {
+                        (livePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
                     val radius = CornerRadius(size.height / 2f)
                     drawRoundRect(
                         color = Color.White.copy(alpha = 0.18f),

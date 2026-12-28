@@ -14,7 +14,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -24,12 +29,25 @@ fun TvQrCodeView(
     size: Dp = 152.dp,
     quietZone: Int = 3,
 ) {
-    val matrix = remember(content) {
-        try {
-            QrCodeGenerator.encode(content)
-        } catch (e: Exception) {
-            emptyArray()
-        }
+    // Pre-rasterize into a tiny 1px-per-module ImageBitmap once per content change
+    // instead of issuing ~1,000 drawRect calls on every frame.
+    val qrBitmap: ImageBitmap? = remember(content, quietZone) {
+        runCatching {
+            val matrix = QrCodeGenerator.encode(content)
+            if (matrix.isEmpty()) return@runCatching null
+            val total = matrix.size + quietZone * 2
+            val pixels = IntArray(total * total) { 0xFFFFFFFF.toInt() }
+            val dark = 0xFF08080B.toInt()
+            for (r in matrix.indices) {
+                val rowOffset = (r + quietZone) * total + quietZone
+                val row = matrix[r]
+                for (c in row.indices) {
+                    if (row[c]) pixels[rowOffset + c] = dark
+                }
+            }
+            android.graphics.Bitmap.createBitmap(pixels, total, total, android.graphics.Bitmap.Config.ARGB_8888)
+                .asImageBitmap()
+        }.getOrNull()
     }
 
     Box(
@@ -40,24 +58,16 @@ fun TvQrCodeView(
             .padding(10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        if (matrix.isNotEmpty()) {
+        if (qrBitmap != null) {
             Canvas(modifier = Modifier.size(size - 19.dp)) {
-                val matrixSize = matrix.size
-                val cellSize = this.size.width / (matrixSize + quietZone * 2)
-
-                for (r in 0 until matrixSize) {
-                    for (c in 0 until matrixSize) {
-                        if (matrix[r][c]) {
-                            val x = (c + quietZone) * cellSize
-                            val y = (r + quietZone) * cellSize
-                            drawRect(
-                                color = Color(0xFF08080B),
-                                topLeft = Offset(x, y),
-                                size = Size(cellSize + 0.5f, cellSize + 0.5f),
-                            )
-                        }
-                    }
-                }
+                drawImage(
+                    image = qrBitmap,
+                    srcOffset = IntOffset.Zero,
+                    srcSize = IntSize(qrBitmap.width, qrBitmap.height),
+                    dstOffset = IntOffset.Zero,
+                    dstSize = IntSize(this.size.width.toInt(), this.size.height.toInt()),
+                    filterQuality = FilterQuality.None,
+                )
             }
         }
     }

@@ -21,7 +21,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -29,11 +28,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.HomeShelf
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
+import com.music.bitchord.data.model.withoutVideos
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.PlayerState
 import com.music.bitchord.playback.playSongs
 import com.music.bitchord.ui.MainViewModel
@@ -74,19 +76,21 @@ fun TvLibraryScreen(
     modifier: Modifier = Modifier,
 ) {
     TvChromePinned()
+    LaunchedEffect(Unit) { viewModel.onLibraryShown() }
     val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
     val libraryState by viewModel.library.collectAsStateWithLifecycle()
+    val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
     val library = (libraryState as? UiState.Success)?.data
-    val scope = rememberCoroutineScope()
     var menuSong by remember { mutableStateOf<Song?>(null) }
 
-    val categories = remember(library, signedIn) {
+    val categories = remember(library, signedIn, preferMusicOnly) {
         buildList {
             add(LibraryCategory.RecentlyPlayed)
             if (signedIn && library != null) {
                 if (library.likedSongs.isNotEmpty()) add(LibraryCategory.Liked)
                 if (library.librarySongs.isNotEmpty()) add(LibraryCategory.Songs)
-                library.shelves.filter { it.items.isNotEmpty() }.forEach { add(LibraryCategory.Collection(it)) }
+                val visibleShelves = if (preferMusicOnly) library.shelves.withoutVideos() else library.shelves
+                visibleShelves.filter { it.items.isNotEmpty() }.forEach { add(LibraryCategory.Collection(it)) }
             }
         }
     }
@@ -94,7 +98,7 @@ fun TvLibraryScreen(
     val selected = categories.firstOrNull { it.key == selectedKey } ?: categories.first()
 
     val play: (List<Song>, Int) -> Unit = { songs, index ->
-        scope.launch { mediaController?.playSongs(songs, index) }
+        viewModel.viewModelScope.launch { mediaController?.playSongs(songs, index) }
         onNavigateToNowPlaying()
     }
 
@@ -208,11 +212,14 @@ private fun TvRecentlyPlayed(
     onPlay: (List<Song>, Int) -> Unit,
     onSongMenu: (Song) -> Unit,
 ) {
-    LaunchedEffect(Unit) { viewModel.loadHistory() }
+    LaunchedEffect(Unit) {
+        viewModel.onLibraryShown()
+        viewModel.loadHistory(force = false)
+    }
     val history by viewModel.history.collectAsStateWithLifecycle()
     when (val state = history) {
         UiState.Loading -> TvPaneLoading()
-        is UiState.Error -> TvErrorState(message = state.message, onRetry = { viewModel.loadHistory() })
+        is UiState.Error -> TvErrorState(message = state.message, onRetry = { viewModel.loadHistory(force = true) })
         is UiState.Success -> if (state.data.isEmpty()) {
             TvEmptyState(title = "Nothing Played Yet", message = "Songs you play show up here.")
         } else {

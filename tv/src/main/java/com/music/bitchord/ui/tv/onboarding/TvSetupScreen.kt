@@ -94,12 +94,17 @@ fun TvSetupScreen(
         step = SetupStep.entries[step.ordinal - 1]
     }
 
+    val reduceAnimation = com.music.bitchord.ui.tv.LocalTvPerformance.current.reduceAnimation
     AnimatedContent(
         targetState = step,
         transitionSpec = {
-            val forward = targetState.ordinal > initialState.ordinal
-            (slideInHorizontally(tween(320)) { if (forward) it / 6 else -it / 6 } + fadeIn(tween(320)))
-                .togetherWith(slideOutHorizontally(tween(240)) { if (forward) -it / 6 else it / 6 } + fadeOut(tween(200)))
+            if (reduceAnimation) {
+                androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
+            } else {
+                val forward = targetState.ordinal > initialState.ordinal
+                (slideInHorizontally(tween(320)) { if (forward) it / 6 else -it / 6 } + fadeIn(tween(320)))
+                    .togetherWith(slideOutHorizontally(tween(240)) { if (forward) -it / 6 else it / 6 } + fadeOut(tween(200)))
+            }
         },
         label = "setupStep",
         modifier = modifier.fillMaxSize(),

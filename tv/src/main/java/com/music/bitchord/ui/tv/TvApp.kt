@@ -121,6 +121,39 @@ fun TvApp(
     val setupVersionCompleted by TvSettings.tvSetupVersionCompleted.collectAsStateWithLifecycle()
     var isRunningSetup by remember(setupVersionCompleted) { mutableStateOf(setupVersionCompleted == 0) }
     var isNowPlayingOpen by remember { mutableStateOf(false) }
+    // One switcher for the whole shell, not per Now Playing visit: its
+    // remembered pairs (backed by the durable VersionChoiceStore) must
+    // survive the player closing and reopening.
+    val versionSwitcher = remember { com.music.bitchord.ui.tv.player.TvVersionSwitcher() }
+    val appContext = androidx.compose.ui.platform.LocalContext.current
+
+    // Warm the picture ahead of the surface: a playing music video is
+    // resolved and pre-buffered paused while browsing, the recorded video
+    // counterpart of an audio track likewise, and the next queue video's URL
+    // is resolved so its first frame does not start from a cold extract.
+    val preloadSong = playerState.song
+    LaunchedEffect(preloadSong?.videoId, preloadSong?.isVideo) {
+        val song = preloadSong ?: return@LaunchedEffect
+        if (song.isVideo) {
+            com.music.bitchord.ui.player.MusicVideoEngine.preload(song.videoId, context = appContext)
+        } else {
+            com.music.bitchord.playback.VersionChoiceStore.counterpartOf(song.videoId)
+                ?.takeIf { it.isVideo }
+                ?.let {
+                    com.music.bitchord.ui.player.MusicVideoEngine.preload(
+                        it.videoId,
+                        context = appContext,
+                    )
+                }
+        }
+    }
+    val nextSong = playerState.queue.getOrNull(playerState.queueIndex + 1)
+    LaunchedEffect(nextSong?.videoId, nextSong?.isVideo) {
+        if (nextSong?.isVideo == true) {
+            // URL + head disk cache only: never evict the current song's prepared decoder.
+            com.music.bitchord.ui.player.MusicVideoEngine.warmUrl(nextSong.videoId, appContext)
+        }
+    }
     val googleAccounts by viewModel.googleAccounts.collectAsStateWithLifecycle()
     val activeAccountId by viewModel.activeAccountId.collectAsStateWithLifecycle()
     val activeProfileId by viewModel.activeProfileId.collectAsStateWithLifecycle()
@@ -195,10 +228,10 @@ fun TvApp(
     val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
     val guestToast by com.music.bitchord.ui.tv.guest.TvGuestBridge.guestToast.collectAsStateWithLifecycle()
     var showGuestQrDialog by remember { mutableStateOf(false) }
-    val appContext = androidx.compose.ui.platform.LocalContext.current
 
     LaunchedEffect(guestWebEnabled, guestWebUrl, karaokeServerUrl) {
         if (guestWebEnabled && guestWebUrl.isBlank()) {
+            delay(3_500L)
             val extras = listOfNotNull(
                 com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeServerUrl)
                     .takeIf { it.isNotBlank() },
@@ -213,7 +246,7 @@ fun TvApp(
         }
     }
 
-    LaunchedEffect(guestWebEnabled, guestWebUrl, karaokeServerUrl, mediaController, playerState) {
+    LaunchedEffect(guestWebEnabled, guestWebUrl, karaokeServerUrl, mediaController) {
         val effective = guestWebUrl.ifBlank {
             com.music.bitchord.ui.tv.guest.TvGuestBridge.deriveGuestUrlFromKaraoke(karaokeServerUrl)
         }
@@ -221,8 +254,10 @@ fun TvApp(
             enabled = guestWebEnabled,
             serverUrl = effective,
             mediaController = mediaController,
-            playerState = playerState,
         )
+    }
+    androidx.compose.runtime.SideEffect {
+        com.music.bitchord.ui.tv.guest.TvGuestBridge.updatePlayerState(playerState)
     }
 
     val spatialAudio by TvSettings.spatialAudioEnabled.collectAsStateWithLifecycle()
@@ -263,9 +298,11 @@ fun TvApp(
             } else {
                 Box(modifier = Modifier.fillMaxSize()) {
                     // The pages stay alive under the player on standard TVs so closing
-                    // it comes back immediately. On low-RAM TVs we unmount the shell
-                    // while Now Playing is open; hoisted state restores it on return.
-                    if (!(perf.isLowRam && isNowPlayingOpen)) {
+                    // it comes back immediately. On low-end TVs (low RAM or the
+                    // weakest video tier) we unmount the shell while Now Playing
+                    // is open so its shelves/compositing stop competing with the
+                    // video decoder; hoisted state restores it on return.
+                    if (!((perf.isLowRam || perf.isLowTier) && isNowPlayingOpen)) {
                         TvMainShell(
                             viewModel = viewModel,
                             mediaController = mediaController,
@@ -289,12 +326,12 @@ fun TvApp(
                     }
                     AnimatedVisibility(
                         visible = isNowPlayingOpen,
-                        enter = if (perf.reduceAnimation) {
+                        enter = if (perf.minimalPlayerMotion) {
                             EnterTransition.None
                         } else {
                             scaleIn(initialScale = 0.94f, animationSpec = tween(260)) + fadeIn(tween(220))
                         },
-                        exit = if (perf.reduceAnimation) {
+                        exit = if (perf.minimalPlayerMotion) {
                             ExitTransition.None
                         } else {
                             fadeOut(tween(180)) + scaleOut(targetScale = 0.97f, animationSpec = tween(180))
@@ -308,6 +345,7 @@ fun TvApp(
                                 playerState = playerState,
                                 onBack = { isNowPlayingOpen = false },
                                 onShowGuestQr = { showGuestQrDialog = true },
+                                versionSwitcher = versionSwitcher,
                             )
                         }
                     }
@@ -366,12 +404,12 @@ fun TvApp(
 private fun Modifier.tvCanvas(artworkUrl: String?): Modifier {
     val palette = TvThemeColors.current
     val perf = LocalTvPerformance.current
-    val flat = perf.reduceDynamicBlur || perf.isLowRam
+    val flat = perf.reduceDynamicBlur
     val shouldTint = palette.tintsCanvas && !flat
     val tintSource = rememberDominantCardColor(
         artworkUrl = if (shouldTint) artworkUrl else null,
         defaultColor = palette.canvasTop,
-        artworkPx = 720,
+        artworkPx = 160,
     )
     val tint = if (perf.reduceAnimation) {
         rememberUpdatedState(tintSource)
@@ -552,57 +590,60 @@ private fun TvMainShell(
                 .focusProperties { onEnter = { if (covered) cancelFocusChange() } }
                 .focusGroup(),
         ) {
-            // The tab's page stays composed under a pushed page — not drawn, and
-            // fenced off from focus — so Back lands on the card that pushed it.
-            CompositionLocalProvider(LocalTvScreenVisible provides (!covered && activeDetail == null)) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = if (activeDetail == null) 1f else 0f }
-                        .focusProperties { onEnter = { if (detailStack.isNotEmpty()) cancelFocusChange() } }
-                        .focusGroup(),
-                ) {
+            // The tab's page stays composed under a pushed page on standard TVs
+            // so Back lands immediately. On low-RAM TVs, skip composing the
+            // hidden tab behind Detail/Artist to halve active bitmap/UI memory.
+            if (!(perf.isLowRam && activeDetail != null)) {
+                CompositionLocalProvider(LocalTvScreenVisible provides (!covered && activeDetail == null)) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            // Down from the tab bar enters the page at its top, never at
-                            // a row remembered from further down.
-                            .focusRequester(contentFocus)
+                            .graphicsLayer { alpha = if (activeDetail == null) 1f else 0f }
+                            .focusProperties { onEnter = { if (detailStack.isNotEmpty()) cancelFocusChange() } }
                             .focusGroup(),
                     ) {
-                        stateHolder.SaveableStateProvider(destination.name) {
-                            when (destination) {
-                                TvDestination.HOME -> TvHomeScreen(
-                                    viewModel = viewModel,
-                                    mediaController = mediaController,
-                                    onNavigateToDetail = openDetail,
-                                    onNavigateToNowPlaying = openNowPlaying,
-                                )
-                                TvDestination.EXPLORE -> TvExploreScreen(
-                                    viewModel = viewModel,
-                                    mediaController = mediaController,
-                                    onNavigateToDetail = openDetail,
-                                    onNavigateToNowPlaying = openNowPlaying,
-                                )
-                                TvDestination.LIBRARY -> TvLibraryScreen(
-                                    viewModel = viewModel,
-                                    mediaController = mediaController,
-                                    playerState = playerState,
-                                    onNavigateToDetail = openDetail,
-                                    onNavigateToNowPlaying = openNowPlaying,
-                                    onOpenAccount = onOpenAccount,
-                                )
-                                TvDestination.SEARCH -> TvSearchScreen(
-                                    viewModel = viewModel,
-                                    mediaController = mediaController,
-                                    onNavigateToDetail = openDetail,
-                                    onNavigateToNowPlaying = openNowPlaying,
-                                )
-                                TvDestination.SETTINGS -> TvSettingsScreen(
-                                    viewModel = viewModel,
-                                    onOpenAccount = onOpenAccount,
-                                    onRunSetupAgain = onRunSetupAgain,
-                                )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                // Down from the tab bar enters the page at its top, never at
+                                // a row remembered from further down.
+                                .focusRequester(contentFocus)
+                                .focusGroup(),
+                        ) {
+                            stateHolder.SaveableStateProvider(destination.name) {
+                                when (destination) {
+                                    TvDestination.HOME -> TvHomeScreen(
+                                        viewModel = viewModel,
+                                        mediaController = mediaController,
+                                        onNavigateToDetail = openDetail,
+                                        onNavigateToNowPlaying = openNowPlaying,
+                                    )
+                                    TvDestination.EXPLORE -> TvExploreScreen(
+                                        viewModel = viewModel,
+                                        mediaController = mediaController,
+                                        onNavigateToDetail = openDetail,
+                                        onNavigateToNowPlaying = openNowPlaying,
+                                    )
+                                    TvDestination.LIBRARY -> TvLibraryScreen(
+                                        viewModel = viewModel,
+                                        mediaController = mediaController,
+                                        playerState = playerState,
+                                        onNavigateToDetail = openDetail,
+                                        onNavigateToNowPlaying = openNowPlaying,
+                                        onOpenAccount = onOpenAccount,
+                                    )
+                                    TvDestination.SEARCH -> TvSearchScreen(
+                                        viewModel = viewModel,
+                                        mediaController = mediaController,
+                                        onNavigateToDetail = openDetail,
+                                        onNavigateToNowPlaying = openNowPlaying,
+                                    )
+                                    TvDestination.SETTINGS -> TvSettingsScreen(
+                                        viewModel = viewModel,
+                                        onOpenAccount = onOpenAccount,
+                                        onRunSetupAgain = onRunSetupAgain,
+                                    )
+                                }
                             }
                         }
                     }
@@ -741,9 +782,10 @@ private fun TvTopBar(
             listOf(TvDestination.HOME, TvDestination.EXPLORE, TvDestination.LIBRARY).forEach { tab ->
                 val interaction = remember { MutableInteractionSource() }
                 val focused by interaction.collectIsFocusedAsState()
-                LaunchedEffect(focused) {
-                    if (focused && destination != tab) {
-                        delay(140)
+                val perf = LocalTvPerformance.current
+                LaunchedEffect(focused, perf.reduceAnimation) {
+                    if (focused && destination != tab && !perf.reduceAnimation) {
+                        delay(250)
                         onSelect(tab)
                     }
                 }

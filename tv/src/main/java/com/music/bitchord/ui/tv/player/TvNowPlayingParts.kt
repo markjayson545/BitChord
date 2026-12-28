@@ -1,6 +1,7 @@
 package com.music.bitchord.ui.tv.player
 
 import android.view.KeyEvent
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
@@ -11,6 +12,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -41,6 +45,8 @@ import androidx.compose.material.icons.rounded.Laptop
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.OndemandVideo
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material3.Icon
@@ -67,6 +73,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -111,12 +118,14 @@ import com.music.bitchord.sharedui.resources.ic_player_play
 import com.music.bitchord.sharedui.resources.ic_player_previous
 import com.music.bitchord.ui.icons.BitChordIcons
 import com.music.bitchord.data.settings.TvPlayerStyle
+import com.music.bitchord.ui.player.AndroidMusicVideo
 import com.music.bitchord.ui.player.ArtworkMeshBackdrop
 import com.music.bitchord.ui.player.CanvasArtworkPlayer
 import com.music.bitchord.ui.player.KaraokeStatus
 import com.music.bitchord.ui.player.SyncedLyricsPanel
 import com.music.bitchord.ui.player.rememberArtworkMesh
 import com.music.bitchord.ui.tv.LocalTvPerformance
+import com.music.bitchord.ui.tv.LocalTvScreenVisible
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvArtwork
 import com.music.bitchord.ui.tv.components.TvButton
@@ -147,20 +156,25 @@ fun TvPlayerBackground(
     artworkUrl: String?,
     style: TvPlayerStyle,
     modifier: Modifier = Modifier,
+    isPlaying: Boolean = true,
+    paused: Boolean = false,
 ) {
     val perf = LocalTvPerformance.current
+    val screenVisible = LocalTvScreenVisible.current
     if (style == TvPlayerStyle.AMOLED) {
         Box(modifier = modifier.fillMaxSize().background(Color.Black))
         return
     }
-    if (perf.reduceDynamicBlur || perf.isLowRam) {
-        Box(modifier = modifier.fillMaxSize().background(TvThemeColors.current.canvasBottom))
-        return
-    }
     val mesh = rememberArtworkMesh(imageUrl = artworkUrl)
     Box(modifier = modifier.fillMaxSize()) {
+        // ArtworkMeshBackdrop uses a pre-blurred 32x32 texture (4 KB VRAM, zero
+        // live RenderEffect blur), so even low-RAM TVs get the living Apple Music
+        // backdrop unless Reduce Animation is explicitly enabled.
         ArtworkMeshBackdrop(
             mesh = mesh,
+            moving = !perf.reduceAnimation,
+            paused = paused || !isPlaying || !screenVisible,
+            targetFps = if (perf.isLowRam || perf.isLowTier) 24 else 60,
             modifier = Modifier.fillMaxSize(),
         )
         Box(
@@ -190,6 +204,7 @@ internal fun TvNowPlayingStage(
     lyricsLoading: Boolean,
     controlsVisible: Boolean,
     canvasPaused: Boolean = false,
+    suppressCanvas: Boolean = false,
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -204,7 +219,8 @@ internal fun TvNowPlayingStage(
     val lyricsCanvasEnabled by TvSettings.tvLyricsCanvasEnabled.collectAsStateWithLifecycle()
     val disableSpotifyCanvas by AppSettings.disableSpotifyCanvas.collectAsStateWithLifecycle()
     val karaokeEnabled by AppSettings.karaokeEnabled.collectAsStateWithLifecycle()
-    val allowCanvas = canvasEnabled && !perf.isLowRam && !perf.reduceAnimation && !karaokeEnabled
+    // TV karaoke runs remotely on the karaoke server, so animated canvas stays available.
+    val allowCanvas = canvasEnabled && !perf.reduceAnimation && !suppressCanvas
     val showCanvas = allowCanvas && (!showLyrics || lyricsCanvasEnabled)
     var canvas by remember(song.videoId) { mutableStateOf<CanvasArtwork?>(null) }
     LaunchedEffect(song.videoId, allowCanvas, disableSpotifyCanvas) {
@@ -278,7 +294,12 @@ internal fun TvNowPlayingStage(
                 },
         ) {
             if (!canvasActive || canvasCover < 0.999f) {
-                TvArtwork(url = song.thumbnailUrl, px = 720, shape = RectangleShape, modifier = Modifier.fillMaxSize())
+                TvArtwork(
+                    url = song.thumbnailUrl,
+                    px = if (perf.isLowRam) 512 else 720,
+                    shape = RectangleShape,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
             if (activeCanvas != null) {
                 CanvasArtworkPlayer(
@@ -342,11 +363,16 @@ internal fun TvNowPlayingStage(
 
         if (showLyrics || side > 0f) {
             val useOffscreenMask = perf.offscreenMasksEnabled && !karaokeEnabled && !canvasActive && underControls > 0f
-            val lyricsEndPad by animateDpAsState(
-                targetValue = if (karaokeEnabled && controlsVisible) 92.dp else 38.dp,
-                animationSpec = tween(220),
-                label = "lyricsEndPad",
-            )
+            val targetLyricsEndPad = if (karaokeEnabled && controlsVisible) 92.dp else 38.dp
+            val lyricsEndPad by if (perf.reduceAnimation) {
+                rememberUpdatedState(targetLyricsEndPad)
+            } else {
+                animateDpAsState(
+                    targetValue = targetLyricsEndPad,
+                    animationSpec = tween(220),
+                    label = "lyricsEndPad",
+                )
+            }
             Box(
                 modifier = Modifier
                     .padding(start = sideStart + sideSize + 51.dp, end = lyricsEndPad)
@@ -395,8 +421,180 @@ internal fun TvNowPlayingStage(
                         isPlaying = isPlaying,
                         onSeekToLine = onSeek,
                         centerFocus = true,
-                        suppressBlur = canvasActive,
+                        suppressBlur = canvasActive || perf.reduceDynamicBlur,
                         modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Full-screen video stage & subtitle lyrics overlay
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Full-screen edge-to-edge music video playback for Android TV.
+ * Always letterboxes cleanly to the full TV screen (never windowed), showing a
+ * spinner on pure black until the first video frame lands.
+ */
+@Composable
+internal fun TvFullscreenVideoStage(
+    videoId: String,
+    artworkUrl: String?,
+    rendered: Boolean,
+    onRenderedChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val perf = LocalTvPerformance.current
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Hardware overlay SurfaceView: zero GPU copy per decoded frame on TV.
+        AndroidMusicVideo(
+            videoId = videoId,
+            fit = true,
+            useSurfaceView = true,
+            instantReveal = perf.minimalPlayerMotion,
+            onRenderedChanged = onRenderedChanged,
+            modifier = Modifier.fillMaxSize(),
+        )
+        // Poster sits above the SurfaceView only until the first frame lands,
+        // matching the warm cover cache size to avoid a cold 1280px decode.
+        if (!rendered) {
+            if (artworkUrl != null) {
+                TvArtwork(
+                    url = artworkUrl,
+                    px = if (perf.isLowRam) 512 else 720,
+                    shape = RectangleShape,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            TvActivityIndicator(size = 36.dp)
+        }
+    }
+}
+
+/**
+ * Returns the caption text active at [positionMs], or null when no cue has
+ * started yet, the cue is an instrumental gap, or its [LyricLine.sungUntilMs]
+ * end time has passed (e.g. silent scenes or dialogue breaks in a music video).
+ */
+internal fun activeVideoCaptionAt(lines: List<LyricLine>, positionMs: Long): String? {
+    if (lines.isEmpty()) return null
+    val active = lines.lastOrNull { it.timeMs <= positionMs } ?: return null
+    if (active.isGap || active.text.isBlank()) return null
+    val endMs = active.sungUntilMs
+    if (endMs != null && positionMs > endMs) return null
+    return active.text
+}
+
+/**
+ * Subtitle-style YouTube video captions overlay rendered at the bottom of a
+ * full-screen music video. Lifts cleanly above [TvTransport] while controls are
+ * visible and hides during silent scenes, intros, and outros.
+ */
+@Composable
+internal fun TvVideoSubtitleLyrics(
+    trackKey: String,
+    lyrics: List<LyricLine>,
+    position: PlaybackPosition,
+    durationMs: Long,
+    isPlaying: Boolean,
+    controlsVisible: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (lyrics.isEmpty()) return
+    val perf = LocalTvPerformance.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var livePosMs by remember(trackKey, position.positionMs) {
+        mutableLongStateOf(position.positionMs.coerceAtLeast(0L))
+    }
+    LaunchedEffect(trackKey, isPlaying, position, durationMs, lifecycleOwner) {
+        if (!isPlaying || !position.advancing || position.sampledAtNanos == 0L) {
+            livePosMs = position.positionMs.coerceAtLeast(0L)
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val carried = (System.nanoTime() - position.sampledAtNanos) / 1_000_000L
+                val next = (position.positionMs + carried.coerceAtLeast(0L))
+                    .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
+                livePosMs = next
+                delay(160L)
+            }
+        }
+    }
+
+    val currentText = remember(lyrics, livePosMs) {
+        activeVideoCaptionAt(lyrics, livePosMs)
+    }
+
+    val bottomPadding by if (perf.reduceAnimation) {
+        rememberUpdatedState(if (controlsVisible) 188.dp else 44.dp)
+    } else {
+        animateDpAsState(
+            targetValue = if (controlsVisible) 188.dp else 44.dp,
+            animationSpec = tween(260),
+            label = "subtitleBottomPad",
+        )
+    }
+
+    AnimatedVisibility(
+        visible = currentText != null,
+        enter = if (perf.reduceAnimation) androidx.compose.animation.EnterTransition.None else fadeIn(tween(180)),
+        exit = if (perf.reduceAnimation) androidx.compose.animation.ExitTransition.None else fadeOut(tween(220)),
+        modifier = modifier
+            .padding(horizontal = 48.dp)
+            .padding(bottom = bottomPadding),
+    ) {
+        val textToShow = currentText ?: return@AnimatedVisibility
+        Column(
+            modifier = Modifier
+                .widthIn(max = 760.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.Black.copy(alpha = 0.64f))
+                .padding(horizontal = 24.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (perf.reduceAnimation) {
+                Text(
+                    text = textToShow,
+                    style = TvType.Title.copy(
+                        fontSize = 23.sp,
+                        lineHeight = 29.sp,
+                        fontWeight = FontWeight.W700,
+                    ),
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                AnimatedContent(
+                    targetState = textToShow,
+                    transitionSpec = {
+                        (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 5 }) togetherWith
+                            (fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 5 })
+                    },
+                    label = "videoSubtitleLine",
+                ) { line ->
+                    Text(
+                        text = line,
+                        style = TvType.Title.copy(
+                            fontSize = 23.sp,
+                            lineHeight = 29.sp,
+                            fontWeight = FontWeight.W700,
+                        ),
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -432,6 +630,10 @@ internal fun TvTransport(
     isLiked: Boolean,
     lyricsAvailable: Boolean,
     lyricsOn: Boolean,
+    isVideoMode: Boolean = false,
+    switchingVersion: Boolean = false,
+    onToggleVersion: (() -> Unit)? = null,
+    onVersionFocus: (() -> Unit)? = null,
     karaokeAvailable: Boolean = false,
     karaokeOn: Boolean = false,
     vocalLevel: Float = 0.2f,
@@ -547,11 +749,28 @@ internal fun TvTransport(
                 )
                 TvTransportButton(
                     icon = BitChordIcons.LyricsQuote,
-                    contentDescription = "Lyrics",
+                    contentDescription = if (isVideoMode) "Captions" else "Lyrics",
                     active = lyricsOn,
                     enabled = lyricsAvailable,
                     onClick = onToggleLyrics,
                 )
+                if (onToggleVersion != null) {
+                    TvTransportButton(
+                        icon = if (isVideoMode) Icons.Rounded.MusicNote else Icons.Rounded.OndemandVideo,
+                        contentDescription = if (isVideoMode) "Switch to Music Only" else "Switch to Video",
+                        active = isVideoMode,
+                        enabled = !switchingVersion,
+                        loading = switchingVersion,
+                        onClick = onToggleVersion,
+                        // Focus is intent on TV: warm the other version now,
+                        // a beat before Select actually asks for it.
+                        modifier = if (onVersionFocus != null) {
+                            Modifier.onFocusChanged { if (it.hasFocus) onVersionFocus() }
+                        } else {
+                            Modifier
+                        },
+                    )
+                }
                 if (karaokeAvailable) {
                     TvTransportButton(
                         icon = Icons.Rounded.Mic,
@@ -612,14 +831,23 @@ internal fun TvTransport(
             onSelect = onSelectOnScrubber,
             onDown = onOpenUpNext,
         )
-        AnimatedVisibility(
-            visible = upNextOpen,
-            enter = expandVertically(tween(300)) + fadeIn(tween(240)),
-            exit = shrinkVertically(tween(260)) + fadeOut(tween(180)),
-        ) {
-            Column {
-                Spacer(modifier = Modifier.height(18.dp))
-                upNext()
+        if (LocalTvPerformance.current.reduceAnimation) {
+            if (upNextOpen) {
+                Column {
+                    Spacer(modifier = Modifier.height(18.dp))
+                    upNext()
+                }
+            }
+        } else {
+            AnimatedVisibility(
+                visible = upNextOpen,
+                enter = expandVertically(tween(300)) + fadeIn(tween(240)),
+                exit = shrinkVertically(tween(260)) + fadeOut(tween(180)),
+            ) {
+                Column {
+                    Spacer(modifier = Modifier.height(18.dp))
+                    upNext()
+                }
             }
         }
     }
@@ -656,41 +884,66 @@ internal fun TvVocalSideSlider(
     onReturnFocus: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val perf = LocalTvPerformance.current
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val clamped = vocalLevel.coerceIn(0f, 1f)
     val percent = (clamped * 100f).roundToInt()
     val muted = percent == 0
-    val animatedLevel by animateFloatAsState(
-        targetValue = clamped,
-        animationSpec = spring(stiffness = 420f, dampingRatio = 0.82f),
-        label = "tvSideVocalLevel",
-    )
-    val trackWidthDp by animateDpAsState(
-        targetValue = if (focused) 8.dp else 6.dp,
-        animationSpec = tween(160),
-        label = "tvSideVocalWidth",
-    )
-    val pillBg by androidx.compose.animation.animateColorAsState(
-        targetValue = if (focused) Color(0xE61C1C22) else Color(0xA6121216),
-        animationSpec = tween(160),
-        label = "tvSideVocalBg",
-    )
-    val borderColor by androidx.compose.animation.animateColorAsState(
-        targetValue = if (focused) Color.White.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.14f),
-        animationSpec = tween(160),
-        label = "tvSideVocalBorder",
-    )
-    val discBg by androidx.compose.animation.animateColorAsState(
-        targetValue = when {
-            muted && focused -> Color(0xFFFA2D48).copy(alpha = 0.22f)
-            muted -> Color.White.copy(alpha = 0.10f)
-            focused -> Color.White.copy(alpha = 0.28f)
-            else -> Color.White.copy(alpha = 0.20f)
-        },
-        animationSpec = tween(160),
-        label = "tvSideVocalDisc",
-    )
+    val targetTrackWidth = if (focused) 8.dp else 6.dp
+    val targetPillBg = if (focused) Color(0xE61C1C22) else Color(0xA6121216)
+    val targetBorder = if (focused) Color.White.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.14f)
+    val targetDiscBg = when {
+        muted && focused -> Color(0xFFFA2D48).copy(alpha = 0.22f)
+        muted -> Color.White.copy(alpha = 0.10f)
+        focused -> Color.White.copy(alpha = 0.28f)
+        else -> Color.White.copy(alpha = 0.20f)
+    }
+    val animatedLevel by if (perf.reduceAnimation) {
+        rememberUpdatedState(clamped)
+    } else {
+        animateFloatAsState(
+            targetValue = clamped,
+            animationSpec = spring(stiffness = 420f, dampingRatio = 0.82f),
+            label = "tvSideVocalLevel",
+        )
+    }
+    val trackWidthDp by if (perf.reduceAnimation) {
+        rememberUpdatedState(targetTrackWidth)
+    } else {
+        animateDpAsState(
+            targetValue = targetTrackWidth,
+            animationSpec = tween(160),
+            label = "tvSideVocalWidth",
+        )
+    }
+    val pillBg by if (perf.reduceAnimation) {
+        rememberUpdatedState(targetPillBg)
+    } else {
+        androidx.compose.animation.animateColorAsState(
+            targetValue = targetPillBg,
+            animationSpec = tween(160),
+            label = "tvSideVocalBg",
+        )
+    }
+    val borderColor by if (perf.reduceAnimation) {
+        rememberUpdatedState(targetBorder)
+    } else {
+        androidx.compose.animation.animateColorAsState(
+            targetValue = targetBorder,
+            animationSpec = tween(160),
+            label = "tvSideVocalBorder",
+        )
+    }
+    val discBg by if (perf.reduceAnimation) {
+        rememberUpdatedState(targetDiscBg)
+    } else {
+        androidx.compose.animation.animateColorAsState(
+            targetValue = targetDiscBg,
+            animationSpec = tween(160),
+            label = "tvSideVocalDisc",
+        )
+    }
     val shape = RoundedCornerShape(26.dp)
 
     Column(
@@ -736,51 +989,54 @@ internal fun TvVocalSideSlider(
             modifier = Modifier
                 .width(18.dp)
                 .height(132.dp)
-                .drawBehind {
-                    val trackWidth = trackWidthDp.toPx()
-                    val trackLeft = (size.width - trackWidth) / 2f
-                    val radius = CornerRadius(trackWidth / 2f)
-                    val thumbRadius = if (focused) 7.dp.toPx() else 5.dp.toPx()
-                    val usableHeight = (size.height - 14.dp.toPx()).coerceAtLeast(1f)
+                .drawWithCache {
                     val topOffset = 7.dp.toPx()
-                    val fillHeight = (usableHeight * animatedLevel).coerceIn(0f, usableHeight)
-                    val thumbCy = topOffset + (usableHeight - fillHeight)
-                    val cx = size.width / 2f
-
-                    // Unfilled BitChord ThinSlider rail
-                    drawRoundRect(
-                        color = Color.White.copy(alpha = if (focused) 0.26f else 0.18f),
-                        topLeft = Offset(trackLeft, topOffset),
-                        size = Size(trackWidth, usableHeight),
-                        cornerRadius = radius,
+                    val usableHeight = (size.height - 14.dp.toPx()).coerceAtLeast(1f)
+                    val activeBrush = Brush.verticalGradient(
+                        colors = listOf(Color.White, Color.White.copy(alpha = 0.86f)),
+                        startY = topOffset,
+                        endY = topOffset + usableHeight,
                     )
+                    onDrawBehind {
+                        val trackWidth = trackWidthDp.toPx()
+                        val trackLeft = (size.width - trackWidth) / 2f
+                        val radius = CornerRadius(trackWidth / 2f)
+                        val thumbRadius = if (focused) 7.dp.toPx() else 5.dp.toPx()
+                        val fillHeight = (usableHeight * animatedLevel).coerceIn(0f, usableHeight)
+                        val thumbCy = topOffset + (usableHeight - fillHeight)
+                        val cx = size.width / 2f
 
-                    // Crisp white active vocal level fill (bottom-to-top)
-                    if (fillHeight > 0.5f) {
+                        // Unfilled BitChord ThinSlider rail
                         drawRoundRect(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(Color.White, Color.White.copy(alpha = 0.86f)),
-                                startY = thumbCy,
-                                endY = topOffset + usableHeight,
-                            ),
-                            topLeft = Offset(trackLeft, thumbCy),
-                            size = Size(trackWidth, fillHeight),
+                            color = Color.White.copy(alpha = if (focused) 0.26f else 0.18f),
+                            topLeft = Offset(trackLeft, topOffset),
+                            size = Size(trackWidth, usableHeight),
                             cornerRadius = radius,
                         )
-                    }
 
-                    if (focused) {
+                        // Crisp white active vocal level fill (bottom-to-top)
+                        if (fillHeight > 0.5f) {
+                            drawRoundRect(
+                                brush = activeBrush,
+                                topLeft = Offset(trackLeft, thumbCy),
+                                size = Size(trackWidth, fillHeight),
+                                cornerRadius = radius,
+                            )
+                        }
+
+                        if (focused) {
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.24f),
+                                radius = thumbRadius + 4.dp.toPx(),
+                                center = Offset(cx, thumbCy),
+                            )
+                        }
                         drawCircle(
-                            color = Color.White.copy(alpha = 0.24f),
-                            radius = thumbRadius + 4.dp.toPx(),
+                            color = Color.White,
+                            radius = thumbRadius,
                             center = Offset(cx, thumbCy),
                         )
                     }
-                    drawCircle(
-                        color = Color.White,
-                        radius = thumbRadius,
-                        center = Offset(cx, thumbCy),
-                    )
                 },
         )
 
@@ -810,6 +1066,7 @@ private fun TvTransportButton(
     onClick: () -> Unit,
     active: Boolean = false,
     enabled: Boolean = true,
+    loading: Boolean = false,
     size: androidx.compose.ui.unit.Dp = 37.dp,
     badge: String? = null,
     modifier: Modifier = Modifier,
@@ -819,13 +1076,15 @@ private fun TvTransportButton(
     Box(
         modifier = modifier
             .size(size)
-            .graphicsLayer { alpha = if (enabled) 1f else 0.4f }
+            .graphicsLayer { alpha = if (enabled || loading) 1f else 0.4f }
             .tvLift(interaction, CircleShape, focusedScale = 1.1f, elevation = 10.dp)
             .tvPlatter(interaction, resting = if (active) TvGlass.FillSelected else TvGlass.Fill)
-            .tvClick(interaction, enabled = enabled, onClick = onClick),
+            .tvClick(interaction, enabled = enabled && !loading, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        if (icon != null) {
+        if (loading) {
+            TvActivityIndicator(size = size * 0.44f)
+        } else if (icon != null) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
@@ -870,10 +1129,10 @@ private fun TvScrubber(
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val frame = remember { mutableLongStateOf(0L) }
-    LaunchedEffect(isPlaying, lifecycleOwner, perf.reduceAnimation, perf.isLowRam) {
+    LaunchedEffect(isPlaying, lifecycleOwner, perf.reduceAnimation) {
         if (!isPlaying) return@LaunchedEffect
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            if (perf.reduceAnimation || perf.isLowRam) {
+            if (perf.reduceAnimation) {
                 while (true) {
                     delay(250L)
                     frame.longValue = System.nanoTime()

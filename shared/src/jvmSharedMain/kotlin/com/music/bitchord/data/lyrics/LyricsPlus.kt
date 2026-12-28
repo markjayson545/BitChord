@@ -42,18 +42,41 @@ object LyricsPlus {
     private val lastGood = AtomicReference<String?>(null)
 
     suspend fun lyrics(
+        query: LyricsQuery,
+        isrc: String? = null,
+    ): List<LyricLine>? {
+        val variants = if (!isrc.isNullOrBlank()) {
+            listOf(query.uploadCleanedTitle to query.searchArtist)
+        } else {
+            query.queryVariants()
+        }
+        for ((variantTitle, variantArtist) in variants) {
+            val found = raceMirrors(query, variantTitle, variantArtist, isrc)
+            if (!found.isNullOrEmpty()) return found
+        }
+        return null
+    }
+
+    suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
         isrc: String? = null,
+    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, album, durationMs), isrc)
+
+    private suspend fun raceMirrors(
+        query: LyricsQuery,
+        title: String,
+        artist: String,
+        isrc: String?,
     ): List<LyricLine>? = coroutineScope {
         val hosts = lastGood.get()
             ?.let { listOf(it) + MIRRORS.filterNot { mirror -> mirror == it } }
             ?: MIRRORS
 
         val pending = hosts.map { host ->
-            host to async(Dispatchers.IO) { fetch(host, title, artist, durationMs, album, isrc) }
+            host to async(Dispatchers.IO) { fetch(host, query, title, artist, isrc) }
         }.toMutableList()
 
         // Take the first mirror to answer with something usable rather than
@@ -78,19 +101,18 @@ object LyricsPlus {
 
     private suspend fun fetch(
         host: String,
+        query: LyricsQuery,
         title: String,
         artist: String,
-        durationMs: Long,
-        album: String?,
         isrc: String?,
     ): List<LyricLine>? = withContext(Dispatchers.IO) {
         val url = "$host/v2/lyrics/get".toHttpUrl().newBuilder()
             .addQueryParameter("title", title)
             .addQueryParameter("artist", artist)
             .apply {
-                val seconds = durationMs / 1000
+                val seconds = query.durationMs / 1000
                 if (seconds > 0) addQueryParameter("duration", seconds.toString())
-                if (!album.isNullOrBlank()) addQueryParameter("album", album)
+                if (!query.album.isNullOrBlank()) addQueryParameter("album", query.album)
                 // Sent alongside the name rather than instead of it: unlike
                 // [BiniLyrics] this backend aggregates several catalogues, and
                 // the ones with no ISRC index still need something to match on.
@@ -101,7 +123,20 @@ object LyricsPlus {
         val body = lyricsGet(url.toString()) ?: return@withContext null
         val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
             ?: return@withContext null
-        parse(response).takeIf { it.isNotEmpty() }
+        val meta = response.metadata
+        if (isrc.isNullOrBlank() && meta?.title != null) {
+            val cand = LyricsMatch.Candidate(
+                title = meta.title,
+                artist = meta.artist,
+                durationSec = meta.duration?.let { if (it > 1000.0) it / 1000.0 else it },
+            )
+            if (!LyricsMatch.matches(cand, query, durationToleranceSec = 6.0)) {
+                return@withContext null
+            }
+        }
+        val lines = parse(response).takeIf { it.isNotEmpty() } ?: return@withContext null
+        if (!LyricsMatch.matchesLyricSpan(lines, query.durationMs)) return@withContext null
+        lines
     }
 
     fun parse(response: Response): List<LyricLine> {
@@ -201,6 +236,9 @@ object LyricsPlus {
     @Serializable
     data class Metadata(
         val agents: Map<String, Agent>? = null,
+        val title: String? = null,
+        val artist: String? = null,
+        val duration: Double? = null,
     )
 
     @Serializable

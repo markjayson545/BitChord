@@ -44,6 +44,11 @@ class TvActivity : ComponentActivity() {
                     val mediaController = rememberMediaController()
                     val playerState = rememberPlayerState(mediaController)
 
+                    androidx.compose.runtime.DisposableEffect(mediaController) {
+                        com.music.bitchord.ui.player.MusicVideoEngine.attach(mediaController)
+                        onDispose { com.music.bitchord.ui.player.MusicVideoEngine.attach(null) }
+                    }
+
                     TvApp(
                         viewModel = viewModel,
                         mediaController = mediaController,

@@ -1,6 +1,7 @@
 import { motion } from 'framer-motion';
 import { ChevronRight, Mic2, Tv } from 'lucide-react';
 import { getPlayNextSummary } from '../playLimits';
+import { sizedThumb } from '../thumb';
 import type { QueueItemDto, TrackDto, TvStateSnapshot } from '../types';
 import { TrackRow } from './TrackRow';
 
@@ -46,10 +47,11 @@ export function QueueTab({ state, myGuestId, onPreview, onRemoveOwn, onOpenNowPl
           >
             {state.nowPlaying.thumbnailUrl ? (
               <img
-                src={state.nowPlaying.thumbnailUrl}
+                src={sizedThumb(state.nowPlaying.thumbnailUrl, 128)}
                 alt=""
                 referrerPolicy="no-referrer"
                 className="h-16 w-16 shrink-0 rounded-[12px] object-cover shadow-lg ring-1 ring-white/14"
+                decoding="async"
               />
             ) : (
               <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-[12px] bg-white/10">

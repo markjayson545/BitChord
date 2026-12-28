@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.SystemClock
 import com.music.bitchord.data.TelemetryProvenance
+import com.music.bitchord.data.model.durationMillis
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import android.util.Log
@@ -166,6 +167,7 @@ import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
 import com.music.bitchord.playback.smart.VersionAudioAligner
 import com.music.bitchord.ui.player.KaraokeStatus
+import com.music.bitchord.ui.player.MusicVideoLimits
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.hapticsFor
 import com.music.bitchord.ui.player.discardBlockedAutoMixAmbient
@@ -2365,6 +2367,12 @@ class PlaybackService : MediaLibraryService() {
             // A stall is the one moment the background copy must get out of
             // the way; a resumed track is when it may continue.
             updateSmartBufferHold(exoPlayer)
+            if (state == Player.STATE_READY && exoPlayer.duration > 0L) {
+                val currentId = exoPlayer.currentMediaItem?.mediaId
+                if (currentId != null && serviceLyricsFor != currentId && serviceLyricsJob?.isActive != true) {
+                    loadLyricsForCurrentTrack()
+                }
+            }
             if (state == Player.STATE_ENDED) {
                 SleepTimer.cancel()
                 // The queue ran dry: this track's smart-buffered copy is done.
@@ -2610,7 +2618,12 @@ class PlaybackService : MediaLibraryService() {
         super.onCreate()
 
         if (com.music.bitchord.data.innertube.Innertube.cookie == null) {
-            com.music.bitchord.data.innertube.Innertube.cookie = com.music.bitchord.auth.AuthStore(this).cookie
+            com.music.bitchord.data.innertube.Innertube.cookie =
+                if (com.music.bitchord.BitChordApplication.authStoreReady) {
+                    com.music.bitchord.BitChordApplication.authStore.cookie
+                } else {
+                    com.music.bitchord.auth.AuthStore(this).cookie
+                }
         }
 
         // First, because everything below assumes it is standing up fresh and
@@ -3938,7 +3951,15 @@ class PlaybackService : MediaLibraryService() {
         // fetched or measured — so it is used whether or not smart alignment
         // is on, and the measurement is skipped.
         val officialMap = YtMusicRepository.versionTimeMap(sourceSong.videoId, targetSong.videoId)
-        val measureAlignment = officialMap == null && AppSettings.smartVersionAlignment.value
+        // TV skips the measurement wait (see MusicVideoLimits): an offset
+        // measured over fetched heads costs seconds before anything switches.
+        val measureAlignment = officialMap == null && AppSettings.smartVersionAlignment.value &&
+            !MusicVideoLimits.skipAlignmentMeasure
+        // Every committed swap is a durable choice, whichever path commits it.
+        val commitSwap: () -> Unit = {
+            VersionChoiceStore.record(sourceSong, targetSong)
+            onSwapCommitted?.invoke()
+        }
         // The bar's sheen still covers the whole swap — standby buffering and
         // the fade — for a mapped cut. Switching back to the version a switch
         // came from has no resolve in front of it, so without this the only
@@ -4003,7 +4024,7 @@ class PlaybackService : MediaLibraryService() {
                     activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
                     activePlayer.seekTo(currentIndex, pos)
                     if (wasPlaying) activePlayer.play()
-                    onSwapCommitted?.invoke()
+                    commitSwap()
                     refreshCustomLayouts()
                     swappingMediaId = null
                     return@launch
@@ -4067,7 +4088,7 @@ class PlaybackService : MediaLibraryService() {
                 activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
                 activePlayer.seekTo(currentIndex, pos)
                 if (wasPlaying) activePlayer.play()
-                onSwapCommitted?.invoke()
+                commitSwap()
                 onTrackBecameCurrent(
                     targetMediaItem,
                     previousEnded = false,
@@ -4095,15 +4116,15 @@ class PlaybackService : MediaLibraryService() {
                     delay(10)
                 }
                 if (standbyPlayer.isPlaying) {
-                    // Now that it is producing audio — still at zero volume —
-                    // put it exactly where the outgoing player is *now*. The
-                    // near-seek lands inside the buffer it already holds, so
-                    // the drift accumulated above collapses to this seek's own
-                    // resume time, which is the one part that cannot go.
-                    standbyPlayer.seekTo(currentIndex, alignedPosition(activePlayer.currentPosition))
-                    val resyncTimeout = SystemClock.elapsedRealtime() + 300L
-                    while (isActive && standbyPlayer.playbackState != Player.STATE_READY && SystemClock.elapsedRealtime() < resyncTimeout) {
-                        delay(10)
+                    val targetNow = alignedPosition(activePlayer.currentPosition)
+                    val drift = kotlin.math.abs(standbyPlayer.currentPosition - targetNow)
+                    // On compact (TV) builds skip the redundant second seek when already close.
+                    if (!MusicVideoLimits.useCompactBuffer || drift > 80L) {
+                        standbyPlayer.seekTo(currentIndex, targetNow)
+                        val resyncTimeout = SystemClock.elapsedRealtime() + 300L
+                        while (isActive && standbyPlayer.playbackState != Player.STATE_READY && SystemClock.elapsedRealtime() < resyncTimeout) {
+                            delay(10)
+                        }
                     }
                 }
             } else {
@@ -4116,8 +4137,18 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
 
-            // Smooth equal-power crossfade transition (~550ms audio morph)
-            val swapCrossfadeMs = 550L
+            // Fast TV swap (0ms on lowest tier, 160ms on mid/high TV, 550ms on phone).
+            val swapCrossfadeMs = if (MusicVideoLimits.useCompactBuffer) {
+                if ((MusicVideoLimits.autoHeightCap ?: 1080) <= 480) 0L else 160L
+            } else {
+                550L
+            }
+            if (swapCrossfadeMs == 0L) {
+                standbyPlayer.volume = 1f
+                adoptPlayerForVersionSwap(outgoing = activePlayer, incoming = standbyPlayer)
+                commitSwap()
+                return@launch
+            }
             val fadeStart = SystemClock.elapsedRealtime()
             if (!holdsSwitchBar) {
                 AppSettings.smartMixInProgress.value = true
@@ -4158,7 +4189,7 @@ class PlaybackService : MediaLibraryService() {
 
                 // Adopt incoming player cleanly
                 adoptPlayerForVersionSwap(outgoing = activePlayer, incoming = standbyPlayer)
-                onSwapCommitted?.invoke()
+                commitSwap()
             } finally {
                 loudnessA.setBlendTrim(1f)
                 loudnessB.setBlendTrim(1f)
@@ -4358,6 +4389,12 @@ class PlaybackService : MediaLibraryService() {
             reason = Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED,
             alreadyAudible = true,
         )
+
+        // The timeline-changed snapshot save never fires for this swap: the
+        // listener reaches the incoming player only after its timeline was
+        // set on the standby. Save here, or a killed process restores the
+        // pre-swap queue (a graceful onDestroy save masked this until now).
+        player?.let(::saveQueueSnapshot)
     }
 
     /** Reopens the current song through YouTube and remembers that choice. */
@@ -4416,6 +4453,8 @@ class PlaybackService : MediaLibraryService() {
         activePlayer.replaceMediaItem(index, targetSong.toMediaItem())
         activePlayer.seekTo(index, position)
         if (wasPlaying) activePlayer.play()
+        VersionChoiceStore.record(song, targetSong)
+        saveQueueSnapshotImmediately(activePlayer)
         refreshCustomLayouts()
     }
 
@@ -5274,7 +5313,12 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun boundedMediaItem(song: Song, canonicalIndex: Int, cycleId: Long): MediaItem {
-        val entry = song.copy(
+        // A manually chosen version of this canonical track wins over the
+        // canonical song itself, so top-up and repeat cycles materialize the
+        // version the listener switched to, not the one the context started
+        // with. The wrapper below re-stamps tier/entry/canonical metadata.
+        val effective = VersionChoiceStore.chosenFor(song.videoId) ?: song
+        val entry = effective.copy(
             queueTier = QueueTier.CONTEXT,
             queueEntryId = "window:${UUID.randomUUID()}",
         )
@@ -10795,9 +10839,11 @@ class PlaybackService : MediaLibraryService() {
             return
         }
 
-        val trackDurationMs = (player?.duration ?: 0L).takeIf { it > 0 } ?: 0L
+        val trackDurationMs = (player?.duration ?: 0L).takeIf { it > 0 } ?: currentSong.durationMillis()
 
         serviceLyricsJob?.cancel()
+        serviceLyrics = null
+        serviceLyricsFor = null
         serviceLyricsJob = scope.launch(Dispatchers.IO) {
             val localUri = currentSong.localUri
             val embedded = localUri?.let { EmbeddedLyrics.forUri(this@PlaybackService, it) }
@@ -10805,6 +10851,17 @@ class PlaybackService : MediaLibraryService() {
             // them synced, which is all a lock-screen line can follow.
             var lines: List<LyricLine>? = embedded?.takeIf(EmbeddedLyrics::isSynced)
             if (lines == null) {
+                // Defer remote lookup until duration is known for non-video tracks
+                // so identify() and caches are never poisoned with durationMs = 0.
+                if (trackDurationMs <= 0L && !currentSong.isVideo) {
+                    if (embedded != null) {
+                        withContext(Dispatchers.Main) {
+                            serviceLyrics = embedded
+                            updateLyricSubtitle()
+                        }
+                    }
+                    return@launch
+                }
                 val found = LyricsRepository.lyrics(
                     videoId = currentSong.videoId,
                     title = currentSong.title,
@@ -10814,6 +10871,7 @@ class PlaybackService : MediaLibraryService() {
                     sources = AppSettings.lyricsSources.value,
                     order = AppSettings.lyricsSourceOrder.value,
                     prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
+                    isVideo = currentSong.isVideo,
                 )
                 lines = found?.lines?.takeIf(EmbeddedLyrics::isSynced) ?: embedded ?: found?.lines
             }

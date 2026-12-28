@@ -2,6 +2,7 @@ package com.music.bitchord
 
 import com.music.bitchord.data.lyrics.KuGou
 import com.music.bitchord.data.lyrics.LyricLine
+import com.music.bitchord.data.lyrics.LyricsQuery
 import com.music.bitchord.data.lyrics.ProviderLyrics
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -106,5 +107,17 @@ class KuGouTest {
         assertTrue(KuGou.isInstrumentalNotice(lines))
         assertFalse(KuGou.isInstrumentalNotice(lines + LyricLine(6000, "first sung line")))
         assertFalse(KuGou.isInstrumentalNotice(emptyList()))
+    }
+
+    @Test
+    fun `filters kugou songs and keyword candidates by edition and feat`() {
+        val query = LyricsQuery.from("Bad Blood (feat. Kendrick Lamar) (Taylor's Version)", "Taylor Swift", durationMs = 200_000L)
+        val soloSong = KuGou.SearchSongResponse.Info(hash = "h1", duration = 200, songname = "Bad Blood (Taylor's Version)", singername = "Taylor Swift")
+        val featSong = KuGou.SearchSongResponse.Info(hash = "h2", duration = 200, songname = "Bad Blood (feat. Kendrick Lamar) (Taylor's Version)", singername = "Taylor Swift")
+        assertEquals(listOf("h2"), KuGou.filterSongs(listOf(soloSong, featSong), query).map { it.hash })
+
+        val soloCand = KuGou.Candidate(id = "c1", accesskey = "k1", song = "Bad Blood (Taylor's Version)", singer = "Taylor Swift", duration = 200_000)
+        val featCand = KuGou.Candidate(id = "c2", accesskey = "k2", song = "Bad Blood (Taylor's Version)", singer = "Taylor Swift, Kendrick Lamar", duration = 200_000)
+        assertEquals("c2", KuGou.filterCandidates(listOf(soloCand, featCand), query)?.id)
     }
 }

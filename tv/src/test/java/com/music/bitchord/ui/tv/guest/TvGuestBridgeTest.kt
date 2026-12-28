@@ -1,6 +1,16 @@
 package com.music.bitchord.ui.tv.guest
 
+import com.music.bitchord.data.model.BrowseItem
+import com.music.bitchord.data.model.BrowseType
+import com.music.bitchord.data.model.SearchFilter
+import com.music.bitchord.data.model.SearchResult
+import com.music.bitchord.data.model.ShelfItem
+import com.music.bitchord.data.model.Song
+import com.music.bitchord.ui.tv.screens.filterTvSearchResults
+import com.music.bitchord.ui.tv.screens.toSong
+import com.music.bitchord.ui.tv.screens.tvSearchFilters
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -147,5 +157,44 @@ class TvGuestBridgeTest {
             "http://192.168.1.50:8766",
             TvGuestBridge.resolveQrUrl("http://10.0.2.2:8766", "http://192.168.1.50:8766"),
         )
+    }
+
+    @Test
+    fun shelfItemToSongPreservesIsVideoFlag() {
+        val videoItem = ShelfItem(
+            title = "Official MV",
+            subtitle = "Artist",
+            thumbnailUrl = "https://example.com/thumb.jpg",
+            videoId = "vid12345678",
+            browseId = null,
+            isVideo = true,
+        )
+        val audioItem = videoItem.copy(videoId = "aud12345678", isVideo = false)
+        assertTrue(videoItem.toSong()!!.isVideo)
+        assertFalse(audioItem.toSong()!!.isVideo)
+    }
+
+    @Test
+    fun tvSearchFiltersAndResultsRespectPreferMusicOnly() {
+        assertFalse(tvSearchFilters(preferMusicOnly = true).contains(SearchFilter.VIDEOS))
+        assertTrue(tvSearchFilters(preferMusicOnly = false).contains(SearchFilter.VIDEOS))
+
+        val audio = Song(videoId = "aud1", title = "Song", artist = "Artist", thumbnailUrl = null, isVideo = false)
+        val video = Song(videoId = "vid1", title = "Video", artist = "Artist", thumbnailUrl = null, isVideo = true)
+        val browse = BrowseItem(browseId = "MPRE1", title = "Album", subtitle = "Artist", thumbnailUrl = null, type = BrowseType.ALBUM)
+        val raw = listOf(
+            SearchResult.TopTrack(video),
+            SearchResult.Track(audio),
+            SearchResult.Track(video),
+            SearchResult.Browse(browse),
+        )
+
+        val filtered = filterTvSearchResults(raw, preferMusicOnly = true)
+        assertEquals(2, filtered.size)
+        assertTrue(filtered.any { it is SearchResult.Track && it.song.videoId == "aud1" })
+        assertTrue(filtered.any { it is SearchResult.Browse })
+
+        val unfiltered = filterTvSearchResults(raw, preferMusicOnly = false)
+        assertEquals(4, unfiltered.size)
     }
 }

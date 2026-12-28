@@ -12,11 +12,18 @@ import {
   suggestionNameKey,
 } from '../innertube.js';
 import {
+  LyricsService,
   artistForLyricsSearch,
   forLyricsSearch,
+  matchesBodyDuration,
+  matchesLyricSpan,
+  matchesTrackCandidate,
   parseLrcLyrics,
   parseLyricsPlusResponse,
+  parseLyricsQuery,
+  parseTtmlDocument,
   parseTtmlLyrics,
+  pickBestLrcLibHit,
 } from '../lyrics.js';
 import { buildServer } from '../server.js';
 import { cleanSearchTerm, isAllowedPreviewAudioUrl, isValidVideoId, trimToCompleteFmp4 } from '../preview.js';
@@ -146,7 +153,81 @@ describe('Lyrics parsers', () => {
     expect(forLyricsSearch('Song Name feat. Guest Artist')).toBe('Song Name');
     expect(forLyricsSearch('Song Name (Acoustic)')).toBe('Song Name (Acoustic)');
     expect(forLyricsSearch('Song Name (Remix)')).toBe('Song Name (Remix)');
+    expect(forLyricsSearch("Bad Blood feat. Kendrick Lamar (Taylor's Version)")).toBe("Bad Blood (Taylor's Version)");
     expect(artistForLyricsSearch('Justin Bieber - Topic')).toBe('Justin Bieber');
+  });
+
+  it('parses structured query variants without losing featured artists', () => {
+    const q = parseLyricsQuery("Bad Blood (feat. Kendrick Lamar) (Taylor's Version) [Official Video]", 'Taylor Swift - Topic');
+    expect(q.uploadCleanedTitle).toBe("Bad Blood (feat. Kendrick Lamar) (Taylor's Version)");
+    expect(q.strippedTitle).toBe("Bad Blood (Taylor's Version)");
+    expect(q.featuredArtists).toEqual(['Kendrick Lamar']);
+    expect(q.fullArtist).toBe('Taylor Swift, Kendrick Lamar');
+    expect(q.queryVariants).toEqual([
+      { title: "Bad Blood (feat. Kendrick Lamar) (Taylor's Version)", artist: 'Taylor Swift' },
+      { title: "Bad Blood (Taylor's Version)", artist: 'Taylor Swift, Kendrick Lamar' },
+    ]);
+  });
+
+  it('extracts TTML body duration and rejects mismatched cuts and span overflows', () => {
+    const doc = parseTtmlDocument(
+      `<tt><body dur="3:31.000"><div><p begin="0:01.000" end="0:03.000">Line</p></div></body></tt>`,
+    );
+    expect(doc.bodyDurationMs).toBe(211_000);
+    expect(matchesBodyDuration(doc.bodyDurationMs, 200_000)).toBe(false);
+    expect(matchesBodyDuration(doc.bodyDurationMs, 211_000)).toBe(true);
+    expect(matchesLyricSpan([{ timeMs: 210_000, text: 'Late' }], 200_000)).toBe(false);
+    expect(matchesLyricSpan([{ timeMs: 190_000, text: 'Ok' }], 200_000)).toBe(true);
+  });
+
+  it('matches featured cuts, isolates editions, and validates LRCLIB candidates', () => {
+    const badBlood = parseLyricsQuery("Bad Blood (feat. Kendrick Lamar) (Taylor's Version)", 'Taylor Swift');
+    const solo = { trackName: "Bad Blood (Taylor's Version)", artistName: 'Taylor Swift', duration: 211, syncedLyrics: '[00:01.00]solo' };
+    const feat = { trackName: "Bad Blood (Taylor's Version)", artistName: 'Taylor Swift, Kendrick Lamar', duration: 200, syncedLyrics: '[00:01.00]feat' };
+    expect(matchesTrackCandidate({ title: solo.trackName, artist: solo.artistName, durationSec: solo.duration }, badBlood, 200_000)).toBe(false);
+    expect(matchesTrackCandidate({ title: feat.trackName, artist: feat.artistName, durationSec: feat.duration }, badBlood, 200_000)).toBe(true);
+    expect(pickBestLrcLibHit([solo], badBlood, 200_000)).toBeNull();
+    expect(pickBestLrcLibHit([solo, feat], badBlood, 200_000)).toBe(feat);
+
+    const soloQuery = parseLyricsQuery("Bad Blood (Taylor's Version)", 'Taylor Swift');
+    expect(matchesTrackCandidate({ title: "Bad Blood (feat. Kendrick Lamar) (Taylor's Version)", artist: 'Taylor Swift', durationSec: 200 }, soloQuery, 211_000)).toBe(false);
+    expect(matchesTrackCandidate({ title: 'Bad Blood (Radio Version)', artist: 'Taylor Swift', durationSec: 211 }, soloQuery, 211_000)).toBe(false);
+    expect(matchesTrackCandidate({ title: 'Bad Blood (Japanese Ver.)', artist: 'Taylor Swift', durationSec: 211 }, soloQuery, 211_000)).toBe(false);
+    expect(matchesTrackCandidate({ title: 'Bad Blood (Clean Version)', artist: 'Taylor Swift', durationSec: 211 }, soloQuery, 211_000)).toBe(false);
+    expect(matchesTrackCandidate({ title: 'Bad Blood (10 Minute Version)', artist: 'Taylor Swift', durationSec: 211 }, soloQuery, 211_000)).toBe(false);
+    expect(matchesTrackCandidate({ title: 'Bad Blood (Mixed)', artist: 'Taylor Swift', durationSec: 211 }, soloQuery, 211_000)).toBe(false);
+
+    const levitating = parseLyricsQuery('Levitating (feat. DaBaby)', 'Dua Lipa');
+    expect(matchesTrackCandidate({ title: 'Levitating', artist: 'Dua Lipa', durationSec: 203 }, levitating, 203_000)).toBe(false);
+
+    const dracula = parseLyricsQuery('Dracula (feat. JENNIE)', 'Tame Impala');
+    expect(matchesTrackCandidate({ title: 'Dracula', artist: 'Tame Impala, JENNIE', durationSec: 205 }, dracula, 205_000)).toBe(true);
+
+    const tumHiHo = parseLyricsQuery('Tum Hi Ho', 'Mithoon, Arijit Singh');
+    expect(matchesTrackCandidate({ title: 'Tum Hi Ho (From "Aashiqui 2")', artist: 'Arijit Singh', durationSec: 262 }, tumHiHo, 262_000)).toBe(true);
+  });
+
+  it('routes music videos strictly to video captions without calling studio providers', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('studio provider must not be called'));
+    const captions = vi.fn().mockResolvedValue([{ timeMs: 1200, endTimeMs: 3200, text: 'Video caption line' }]);
+    const lyricsTab = vi.fn().mockResolvedValue([{ timeMs: 500, text: 'Should not run' }]);
+    const svc = new LyricsService({ captions, lyrics: lyricsTab } as any);
+    try {
+      const res = await svc.lookup({
+        videoId: 'dQw4w9WgXcQ',
+        title: "Bad Blood (feat. Kendrick Lamar) (Taylor's Version)",
+        artist: 'Taylor Swift',
+        durationMs: 245_000,
+        isVideo: true,
+      });
+      expect(res.source).toBe('YouTube captions');
+      expect(res.syncType).toBe('line');
+      expect(captions).toHaveBeenCalledWith('dQw4w9WgXcQ');
+      expect(lyricsTab).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
 
@@ -1306,5 +1387,218 @@ describe('Strict karaoke-machine guest API & TV WebSocket hub', () => {
     expect(popIds).toContain(chartTrack1.videoId);
     expect(popIds).toContain(chartTrack2.videoId);
     expect(popIds.filter((id: string) => id === hitTrack.videoId)).toHaveLength(1);
+  });
+
+  it('defaults preferMusicOnly to true when TV is disconnected, syncs with TV, and filters videos', async () => {
+    const omv = parseTwoRowItem({
+      title: { runs: [{ text: 'Song (Official Video)' }] },
+      subtitle: { runs: [{ text: 'Artist • 12M views' }] },
+      navigationEndpoint: {
+        watchEndpoint: {
+          videoId: 'omv00000001',
+          watchEndpointMusicSupportedConfigs: {
+            watchEndpointMusicConfig: { musicVideoType: 'MUSIC_VIDEO_TYPE_OMV' },
+          },
+        },
+      },
+    });
+    const ugc = parseTwoRowItem({
+      title: { runs: [{ text: 'Live Cover' }] },
+      subtitle: { runs: [{ text: 'Singer' }] },
+      navigationEndpoint: {
+        watchEndpoint: {
+          videoId: 'ugc00000001',
+          watchEndpointMusicSupportedConfigs: {
+            watchEndpointMusicConfig: { musicVideoType: 'MUSIC_VIDEO_TYPE_UGC' },
+          },
+        },
+      },
+    });
+    const songRow = parseTwoRowItem({
+      title: { runs: [{ text: 'Studio Track' }] },
+      subtitle: { runs: [{ text: 'Artist' }] },
+      navigationEndpoint: {
+        watchEndpoint: {
+          videoId: 'atv00000001',
+          watchEndpointMusicSupportedConfigs: {
+            watchEndpointMusicConfig: { musicVideoType: 'MUSIC_VIDEO_TYPE_ATV' },
+          },
+        },
+      },
+    });
+    expect(omv?.kind).toBe('video');
+    expect(ugc?.kind).toBe('video');
+    expect(songRow?.kind).toBe('song');
+
+    const audioTrack = makeTrack('aud00000001', 'Clean Song', 'Artist');
+    const videoTrack = makeTrack('vid00000001', 'Music Video', 'Artist', { isVideo: true });
+    const mockInnertube = {
+      searchSuggestions: vi.fn(async () => ({
+        queries: ['test'],
+        items: [
+          { kind: 'song' as const, id: 'aud00000001', videoId: 'aud00000001', title: 'Clean Song', subtitle: 'Artist' },
+          { kind: 'video' as const, id: 'vid00000001', videoId: 'vid00000001', title: 'Music Video', subtitle: 'Artist' },
+        ],
+      })),
+      search: vi.fn(async (_q: string, filter: string) => ({
+        items: [
+          { kind: 'song' as const, id: 'aud00000001', videoId: 'aud00000001', title: 'Clean Song', subtitle: 'Artist' },
+          { kind: 'video' as const, id: 'vid00000001', videoId: 'vid00000001', title: 'Music Video', subtitle: 'Artist' },
+        ],
+        sections:
+          filter === 'all'
+            ? [
+                {
+                  title: 'Top result',
+                  kind: 'top' as const,
+                  items: [
+                    { kind: 'video' as const, id: 'vid00000001', videoId: 'vid00000001', title: 'Music Video', subtitle: 'Artist' },
+                  ],
+                },
+                {
+                  title: 'Videos',
+                  kind: 'videos' as const,
+                  items: [
+                    { kind: 'video' as const, id: 'vid00000001', videoId: 'vid00000001', title: 'Music Video', subtitle: 'Artist' },
+                  ],
+                },
+                {
+                  title: 'Songs',
+                  kind: 'songs' as const,
+                  items: [
+                    { kind: 'song' as const, id: 'aud00000001', videoId: 'aud00000001', title: 'Clean Song', subtitle: 'Artist' },
+                  ],
+                },
+              ]
+            : undefined,
+        continuation: null,
+      })),
+      browse: vi.fn(async (id: string) => ({
+        browseId: id,
+        kind: 'artist' as const,
+        title: 'Artist',
+        subtitle: '',
+        tracks: [audioTrack, videoTrack],
+        shelves: [
+          {
+            title: 'Videos',
+            layout: 'songs' as const,
+            items: [
+              { kind: 'video' as const, id: 'vid00000001', videoId: 'vid00000001', title: 'Music Video', subtitle: 'Artist' },
+            ],
+          },
+          {
+            title: 'Albums',
+            layout: 'squares' as const,
+            items: [{ kind: 'album' as const, id: 'MPRE1', browseId: 'MPRE1', title: 'Album', subtitle: '2025' }],
+          },
+        ],
+      })),
+      popularCharts: vi.fn(async () => ({
+        trendingTracks: [audioTrack, videoTrack],
+        topArtists: [],
+        chartPlaylists: [],
+        newAlbums: [],
+      })),
+      quickPicks: vi.fn(async () => [audioTrack, videoTrack]),
+      discoverShelves: vi.fn(async () => [
+        {
+          title: 'Videos',
+          layout: 'songs' as const,
+          items: [
+            { kind: 'video' as const, id: 'vid00000001', videoId: 'vid00000001', title: 'Music Video', subtitle: 'Artist' },
+          ],
+        },
+      ]),
+      moodGenres: vi.fn(async () => []),
+      radio: vi.fn(async () => [audioTrack, videoTrack]),
+    } as any;
+
+    const hub = new TvHub('http://127.0.0.1:0', 0);
+    expect(hub.getState().preferMusicOnly).toBe(true);
+
+    const { app } = await buildServer({ hub, innertube: mockInnertube, port: 0 });
+    const addr = await app.listen({ port: 0, host: '127.0.0.1' });
+    cleanups.push(() => app.close());
+
+    // Disconnected -> music-only ON by default.
+    const suggestOn = await (await fetch(`${addr}/api/guest/search/suggest?q=test`)).json();
+    expect(suggestOn.items.map((i: any) => i.id)).toEqual(['aud00000001']);
+
+    const searchOn = await (await fetch(`${addr}/api/guest/search?q=test&filter=all`)).json();
+    expect(searchOn.items.map((i: any) => i.id)).toEqual(['aud00000001']);
+    expect(searchOn.sections.map((s: any) => s.kind)).toEqual(['songs']);
+
+    const videoSearchRemapped = await (await fetch(`${addr}/api/guest/search?q=test&filter=videos`)).json();
+    expect(mockInnertube.search).toHaveBeenLastCalledWith('test', 'songs', undefined);
+    expect(videoSearchRemapped.items.map((i: any) => i.id)).toEqual(['aud00000001']);
+
+    const browseOn = await (await fetch(`${addr}/api/guest/browse?id=UC123`)).json();
+    expect(browseOn.tracks.map((t: TrackDto) => t.videoId)).toEqual(['aud00000001']);
+    expect(browseOn.shelves.map((s: any) => s.title)).toEqual(['Albums']);
+
+    const suggOn = await (await fetch(`${addr}/api/guest/suggestions`)).json();
+    expect(suggOn.popular.map((t: TrackDto) => t.videoId)).toEqual(['aud00000001']);
+    expect(suggOn.quickPicks.map((t: TrackDto) => t.videoId)).toEqual(['aud00000001']);
+    expect(suggOn.shelves).toEqual([]);
+
+    // Connect TV with preferMusicOnly = false.
+    const tvWs = new WebSocket(addr.replace('http://', 'ws://') + '/ws/tv');
+    await new Promise<void>((resolve) => {
+      tvWs.on('open', () => {
+        tvWs.send(
+          JSON.stringify({
+            type: 'tv_hello',
+            deviceName: 'Living Room TV',
+            preferMusicOnly: false,
+          }),
+        );
+        resolve();
+      });
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(hub.getState().preferMusicOnly).toBe(false);
+
+    const searchOff = await (await fetch(`${addr}/api/guest/search?q=test&filter=all`)).json();
+    expect(searchOff.items.map((i: any) => i.id)).toEqual(['aud00000001', 'vid00000001']);
+    expect(searchOff.sections.some((s: any) => s.kind === 'videos')).toBe(true);
+
+    const suggOff = await (await fetch(`${addr}/api/guest/suggestions`)).json();
+    expect(suggOff.popular.map((t: TrackDto) => t.videoId)).toEqual(['aud00000001', 'vid00000001']);
+    expect(suggOff.quickPicks.map((t: TrackDto) => t.videoId)).toEqual(['aud00000001', 'vid00000001']);
+    expect(suggOff.shelves).toHaveLength(1);
+
+    // TV flips preferMusicOnly back to true via tv_state.
+    tvWs.send(
+      JSON.stringify({
+        type: 'tv_state',
+        playing: false,
+        positionMs: 0,
+        durationMs: 0,
+        preferMusicOnly: true,
+        nowPlaying: null,
+        queue: [],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(hub.getState().preferMusicOnly).toBe(true);
+
+    // Disconnect TV while last value was false -> still reverts to true.
+    tvWs.send(
+      JSON.stringify({
+        type: 'tv_state',
+        playing: false,
+        positionMs: 0,
+        durationMs: 0,
+        preferMusicOnly: false,
+        nowPlaying: null,
+        queue: [],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(hub.getState().preferMusicOnly).toBe(false);
+    tvWs.close();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(hub.getState().preferMusicOnly).toBe(true);
   });
 });

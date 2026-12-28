@@ -42,11 +42,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.DetailPage
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
+import com.music.bitchord.data.model.withoutVideos
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.PlayerState
 import com.music.bitchord.playback.playSongs
 import com.music.bitchord.ui.MainViewModel
@@ -86,7 +89,6 @@ fun TvDetailScreen(
 ) {
     val detailStack by viewModel.detailStack.collectAsStateWithLifecycle()
     val page = detailStack.lastOrNull { it.browseId == browseId }
-    val scope = rememberCoroutineScope()
     var menuSong by remember { mutableStateOf<Song?>(null) }
 
     val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -102,7 +104,7 @@ fun TvDetailScreen(
     LaunchedEffect(browseId) { if (page == null) reopen() }
 
     val play: (List<Song>, Int) -> Unit = { songs, index ->
-        scope.launch { mediaController?.playSongs(songs, index) }
+        viewModel.viewModelScope.launch { mediaController?.playSongs(songs, index) }
         onNavigateToNowPlaying()
     }
     val shuffle: (List<Song>) -> Unit = { songs -> if (songs.isNotEmpty()) play(songs.shuffled(), 0) }
@@ -179,19 +181,27 @@ private fun TvReleaseContent(
     val songsState = page?.songs
     val songs = (songsState as? UiState.Success)?.data.orEmpty()
     val summary = remember(songs) { songs.summary() }
-    val suggested = page?.suggestedSongs.orEmpty()
+    val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
+    val rawSuggested = page?.suggestedSongs.orEmpty()
+    val suggested = remember(rawSuggested, preferMusicOnly) {
+        if (preferMusicOnly) rawSuggested.filterNot { it.isVideo } else rawSuggested
+    }
+    val rawSections = page?.sections.orEmpty()
+    val sections = remember(rawSections, preferMusicOnly) {
+        if (preferMusicOnly) rawSections.withoutVideos() else rawSections
+    }
     val numbered = type == BrowseType.ALBUM
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val perf = LocalTvPerformance.current
-    val skipTint = perf.reduceDynamicBlur || perf.isLowRam
+    val skipTint = perf.reduceDynamicBlur
     TvChromeScrollEffect(listState)
 
     // The cover's colour, washed down from the top of the page.
     val dominant = rememberDominantCardColor(
         artworkUrl = if (skipTint) null else artworkUrl,
         defaultColor = Color.Transparent,
-        artworkPx = 720,
+        artworkPx = 160,
     )
     val animatedTint = if (perf.reduceAnimation) {
         null
@@ -234,7 +244,12 @@ private fun TvReleaseContent(
                     canPlay = songs.isNotEmpty(),
                     onPlay = { onPlay(songs, 0) },
                     onShuffle = { onShuffle(songs) },
-                    onActionsFocused = { scope.launch { listState.animateScrollToItem(0) } },
+                    onActionsFocused = {
+                        scope.launch {
+                            if (perf.reduceAnimation) listState.scrollToItem(0)
+                            else listState.animateScrollToItem(0)
+                        }
+                    },
                 )
             }
 
@@ -306,7 +321,7 @@ private fun TvReleaseContent(
                 }
             }
 
-            page?.sections?.forEachIndexed { index, shelf ->
+            sections.forEachIndexed { index, shelf ->
                 if (shelf.items.isEmpty()) return@forEachIndexed
                 item(key = "section#$index", contentType = "section") {
                     TvShelf(
@@ -355,7 +370,7 @@ private fun TvReleaseHeader(
         val shape = RoundedCornerShape(10.dp)
         TvArtwork(
             url = artworkUrl,
-            px = 720,
+            px = if (perf.isLowRam) 480 else 512,
             shape = shape,
             modifier = Modifier
                 .size(232.dp)

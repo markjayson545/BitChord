@@ -94,6 +94,7 @@ object LyricsRepository {
         order: List<LyricsSource> = LyricsSource.entries,
         prioritizeSyllableSync: Boolean = false,
         isrc: String? = null,
+        isVideo: Boolean = false,
         /** Called from the provider job itself, including for lazily-started providers. */
         onSourceStarted: ((LyricsSource) -> Unit)? = null,
         /**
@@ -105,15 +106,22 @@ object LyricsRepository {
         onSourceCancelled: ((LyricsSource) -> Unit)? = null,
     ): Result? {
         // A hand-picked provider (one source) is the drawer's business, not
-        // an answer another device should be handed for this track.
-        if (sources.size <= 1) {
-            return lookup(videoId, title, artist, durationMs, album, sources, order, prioritizeSyllableSync, isrc, onSourceStarted, onSourceResult, onSourceCancelled)
+        // an answer another device should be handed for this track. A lookup
+        // without a duration is also never shared: without length checks it
+        // could answer with the wrong cut and poison other consumers.
+        if (sources.size <= 1 || (!isVideo && durationMs <= 0L)) {
+            return lookup(
+                videoId, title, artist, durationMs, album, sources, order,
+                prioritizeSyllableSync, isrc, isVideo, onSourceStarted, onSourceResult, onSourceCancelled,
+            )
         }
         val answer = kotlinx.coroutines.CompletableDeferred<Result?>()
         recent[videoId] = answer
         return try {
-            lookup(videoId, title, artist, durationMs, album, sources, order, prioritizeSyllableSync, isrc, onSourceStarted, onSourceResult, onSourceCancelled)
-                .also { answer.complete(it) }
+            lookup(
+                videoId, title, artist, durationMs, album, sources, order,
+                prioritizeSyllableSync, isrc, isVideo, onSourceStarted, onSourceResult, onSourceCancelled,
+            ).also { answer.complete(it) }
         } catch (error: Throwable) {
             // Cancelled or failed: nothing to share, and a waiting device
             // should look elsewhere rather than be told "no lyrics".
@@ -152,26 +160,37 @@ object LyricsRepository {
         order: List<LyricsSource>,
         prioritizeSyllableSync: Boolean,
         isrc: String?,
+        isVideo: Boolean,
         onSourceStarted: ((LyricsSource) -> Unit)?,
         onSourceResult: ((LyricsSource, Result?) -> Unit)?,
         onSourceCancelled: ((LyricsSource) -> Unit)?,
     ): Result? = coroutineScope {
-        val sequence = (order + LyricsSource.offered)
-            .distinct()
-            .filter { it in sources && !it.hidden }
+        val isManualSingle = sources.size <= 1
+        // Music videos have visual intros/outros/scenes that drift against
+        // studio-cut lyrics. Automatic lookups use video subtitles ONLY
+        // (manual creator captions, falling back to auto-generated captions).
+        val sequence = if (isVideo && !isManualSingle) {
+            if (LyricsSource.YOUTUBE_TRANSCRIPT in sources && !LyricsSource.YOUTUBE_TRANSCRIPT.hidden) {
+                listOf(LyricsSource.YOUTUBE_TRANSCRIPT)
+            } else {
+                emptyList()
+            }
+        } else {
+            (order + LyricsSource.offered)
+                .distinct()
+                .filter { it in sources && !it.hidden }
+        }
+        if (sequence.isEmpty()) return@coroutineScope null
 
-        // Every source but [SimpMusicLyrics] is asked for a name, and
-        // YouTube's is not the name anyone catalogued. Cleaned once, here,
-        // rather than by whichever source thought to do it for itself.
-        val searchTitle = title.forLyricsSearch()
-        val searchArtist = artist.artistForLyricsSearch()
+        val query = LyricsQuery.from(title, artist, album, durationMs)
 
-        // Settled before anyone is asked for words, so every source that can
-        // name the recording does. What the caller knows beats what we worked
-        // out last time, and both beat asking again.
-        val known = isrc?.takeIf { it.isNotBlank() } ?: isrcs[videoId]
-        val hit = if (known == null) {
-            identify(videoId, searchTitle, searchArtist, durationMs, album, sequence)
+        // Manual single-provider switches bypass the cached ISRC so picking
+        // another source performs a fresh match instead of repeating a stale one.
+        // Without a known duration, skip identify() so we never poison isrcs[videoId].
+        val explicitIsrc = isrc?.takeIf { it.isNotBlank() }
+        val known = explicitIsrc ?: if (!isManualSingle && durationMs > 0L) isrcs[videoId] else null
+        val hit = if (known == null && !isVideo && durationMs > 0L) {
+            identify(videoId, query, sequence)
         } else {
             null
         }
@@ -188,11 +207,9 @@ object LyricsRepository {
                     val found = fetch(
                         source,
                         videoId,
-                        searchTitle,
-                        searchArtist,
-                        durationMs,
-                        album,
+                        query,
                         recording,
+                        isVideo,
                         hit,
                         documents::get,
                     )?.let { result(source, it) }
@@ -251,37 +268,39 @@ object LyricsRepository {
     private suspend fun fetch(
         source: LyricsSource,
         videoId: String,
-        title: String,
-        artist: String,
-        durationMs: Long,
-        album: String?,
+        query: LyricsQuery,
         isrc: String?,
+        isVideo: Boolean,
         /** What [identify] already found, where it ran; saves a second search. */
         hit: BiniLyrics.Hit?,
         /** Fetches a document once per lookup, however many sources want it. */
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
         val found = when (source) {
-            LyricsSource.LRC_RED -> LrcRed.lyrics(title, artist, durationMs, isrc, get)
-            LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(title, artist, durationMs, album)
-            LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(title, artist, durationMs, album)
-            LyricsSource.LYRICS_PLUS -> LyricsPlus.lyrics(title, artist, durationMs, album, isrc)
+            LyricsSource.LRC_RED -> LrcRed.lyrics(query, isrc, get)
+            LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(query)
+            LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(query)
+            LyricsSource.LYRICS_PLUS -> LyricsPlus.lyrics(query, isrc)
             LyricsSource.BINI_LYRICS ->
-                (hit?.let { BiniLyrics.lyricsFor(it, get) }
-                    ?: BiniLyrics.lyrics(title, artist, durationMs, album, isrc, get))
-                    ?.also { remember(videoId, it.isrc) }
+                (hit?.let { BiniLyrics.lyricsFor(it, query.durationMs, get) }
+                    ?: BiniLyrics.lyrics(query, isrc, get))
+                    ?.also { if (query.durationMs > 0L) remember(videoId, it.isrc) }
                     ?.lines
-            LyricsSource.UNISON -> Unison.lyrics(title, artist, durationMs, album)
-            LyricsSource.SIMP_MUSIC -> SimpMusicLyrics.lyrics(videoId, durationMs)
+            LyricsSource.UNISON -> Unison.lyrics(query, videoId)
+            LyricsSource.SIMP_MUSIC -> SimpMusicLyrics.lyrics(videoId, query.durationMs)
             LyricsSource.YOUTUBE_TRANSCRIPT -> YouTubeTranscriptLyrics.lyrics(videoId)
             LyricsSource.YOUTUBE_MUSIC -> YouTubeMusicLyrics.lyrics(videoId)
-            LyricsSource.LRCLIB -> LrcLib.lyrics(title, artist, durationMs)
-            LyricsSource.KUGOU -> KuGou.lyrics(title, artist, durationMs, album)
-            LyricsSource.MEGALOBIZ -> Megalobiz.lyrics(title, artist)
-            LyricsSource.GENIUS -> Genius.lyrics(title, artist)
+            LyricsSource.LRCLIB -> LrcLib.lyrics(query)
+            LyricsSource.KUGOU -> KuGou.lyrics(query)
+            LyricsSource.MEGALOBIZ -> Megalobiz.lyrics(query.uploadCleanedTitle, query.searchArtist)
+            LyricsSource.GENIUS -> Genius.lyrics(query)
         }
         // An instrumental's "pure music, please enjoy" is no lyrics, whoever relays it.
-        return found?.takeUnless(KuGou::isInstrumentalNotice)
+        val nonInstrumental = found?.takeUnless(KuGou::isInstrumentalNotice) ?: return null
+        if (isVideo || source == LyricsSource.YOUTUBE_TRANSCRIPT || source == LyricsSource.YOUTUBE_MUSIC) {
+            return nonInstrumental
+        }
+        return nonInstrumental.takeIf { LyricsMatch.matchesLyricSpan(it, query.durationMs) }
     }
 
     /**
@@ -314,15 +333,12 @@ object LyricsRepository {
      */
     private suspend fun identify(
         videoId: String,
-        title: String,
-        artist: String,
-        durationMs: Long,
-        album: String?,
+        query: LyricsQuery,
         sequence: List<LyricsSource>,
     ): BiniLyrics.Hit? {
-        if (LyricsSource.BINI_LYRICS !in sequence) return null
+        if (LyricsSource.BINI_LYRICS !in sequence || query.durationMs <= 0L) return null
         val hit = withTimeoutOrNull(IDENTIFY_TIMEOUT_MS) {
-            runCatching { BiniLyrics.identify(title, artist, durationMs, album) }.getOrNull()
+            runCatching { BiniLyrics.identify(query) }.getOrNull()
         }
         if (hit == null) return null
         remember(videoId, hit.isrc)

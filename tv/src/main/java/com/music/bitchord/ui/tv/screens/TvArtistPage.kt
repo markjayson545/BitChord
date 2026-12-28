@@ -43,12 +43,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.size.Precision
 import com.music.bitchord.data.canvas.AppleArtistArt
 import com.music.bitchord.data.canvas.AppleArtistArtRepository
 import com.music.bitchord.data.canvas.appleCatalogue
@@ -59,6 +62,8 @@ import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.model.artworkAt
+import com.music.bitchord.data.model.withoutVideos
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.components.ProvideTvComfortScrolling
@@ -109,7 +114,11 @@ internal fun TvArtistContent(
     modifier: Modifier = Modifier,
 ) {
     val songs = (page?.songs as? UiState.Success)?.data.orEmpty()
-    val sections = page?.sections.orEmpty()
+    val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
+    val rawSections = page?.sections.orEmpty()
+    val sections = remember(rawSections, preferMusicOnly) {
+        if (preferMusicOnly) rawSections.withoutVideos() else rawSections
+    }
     val topRelease = remember(sections) { sections.topRelease() }
 
     // Apple Music's photo and title logo for this artist, found by name, as the
@@ -127,6 +136,7 @@ internal fun TvArtistContent(
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val perf = LocalTvPerformance.current
     TvChromeScrollEffect(listState)
 
     val uiScale by TvSettings.tvUiScale.collectAsStateWithLifecycle()
@@ -141,7 +151,7 @@ internal fun TvArtistContent(
             item(key = "hero", contentType = "hero") {
                 TvArtistHero(
                     name = page?.title ?: title,
-                    heroUrl = appleArt?.heroUrl ?: (page?.thumbnailUrl ?: artworkUrl).artworkAt(1280),
+                    heroUrl = appleArt?.heroUrl ?: (page?.thumbnailUrl ?: artworkUrl).artworkAt(if (perf.isLowRam) 640 else 960),
                     appleArt = appleArt,
                     stats = listOfNotNull(page?.monthlyListenerCount, page?.subscriberCountText).joinToString(" · "),
                     height = heroHeight,
@@ -150,7 +160,12 @@ internal fun TvArtistContent(
                     onPlay = { onPlay(songs, 0) },
                     onShuffle = { onShuffle(songs) },
                     onToggleSubscription = onToggleSubscription,
-                    onActionsFocused = { scope.launch { listState.animateScrollToItem(0) } },
+                    onActionsFocused = {
+                        scope.launch {
+                            if (perf.reduceAnimation) listState.scrollToItem(0)
+                            else listState.animateScrollToItem(0)
+                        }
+                    },
                 )
             }
 
@@ -195,15 +210,16 @@ internal fun TvArtistContent(
                             spacing = 19.dp,
                             top = 8.dp,
                             bottom = 8.dp,
-                        ) { _, column ->
+                        ) { colIdx, column ->
                             Column(modifier = Modifier.width(304.dp)) {
-                                column.forEach { song ->
+                                column.forEachIndexed { rowIdx, song ->
+                                    val songIndex = colIdx * SongsPerColumn + rowIdx
                                     TvSongRow(
                                         song = song,
                                         showArtwork = true,
                                         isCurrent = song.videoId == playingId,
                                         isPlaying = isPlaying,
-                                        onClick = { onPlay(top, top.indexOf(song)) },
+                                        onClick = { onPlay(top, songIndex) },
                                         onLongClick = { onSongMenu(song) },
                                     )
                                 }
@@ -216,7 +232,9 @@ internal fun TvArtistContent(
             sections.forEachIndexed { index, shelf ->
                 if (shelf.items.isEmpty()) return@forEachIndexed
                 item(key = "section#$index", contentType = "section") {
-                    val artists = shelf.items.count { it.browseId?.startsWith("UC") == true } * 2 > shelf.items.size
+                    val artists = remember(shelf.items) {
+                        shelf.items.count { it.browseId?.startsWith("UC") == true } * 2 > shelf.items.size
+                    }
                     TvShelf(
                         title = shelf.title,
                         subtitle = shelf.subtitle.takeIf { it.isNotBlank() },
@@ -275,15 +293,34 @@ private fun TvArtistHero(
     onToggleSubscription: () -> Unit,
     onActionsFocused: () -> Unit,
 ) {
+    val context = LocalContext.current
     val perf = LocalTvPerformance.current
     val palette = TvThemeColors.current
     val canvasBottom = palette.canvasBottom
+    val heroRequest = remember(context, heroUrl, perf.isLowRam) {
+        if (heroUrl.isNullOrBlank()) null
+        else ImageRequest.Builder(context)
+            .data(heroUrl)
+            .size(if (perf.isLowRam) 640 else 960, if (perf.isLowRam) 360 else 540)
+            .precision(Precision.INEXACT)
+            .build()
+    }
+    val logo = appleArt?.logoUrl
+    val logoRequest = remember(context, logo) {
+        logo?.let {
+            ImageRequest.Builder(context)
+                .data(it)
+                .size(512, 160)
+                .precision(Precision.INEXACT)
+                .build()
+        }
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(height),
     ) {
-        if (!heroUrl.isNullOrBlank()) {
+        if (heroRequest != null) {
             val imageModifier = if (perf.offscreenMasksEnabled) {
                 // Faded out to transparent rather than to a colour, so the photo
                 // melts into whatever canvas is behind it with no seam. The
@@ -312,7 +349,7 @@ private fun TvArtistHero(
                     }
             }
             AsyncImage(
-                model = heroUrl,
+                model = heroRequest,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 alignment = Alignment.TopCenter,
@@ -324,12 +361,11 @@ private fun TvArtistHero(
                 .align(Alignment.BottomStart)
                 .padding(start = TvDimensions.SafeMarginHorizontal, end = TvDimensions.SafeMarginHorizontal, bottom = 8.dp),
         ) {
-            val logo = appleArt?.logoUrl
             var logoShown by remember(logo) { mutableStateOf(false) }
-            if (logo != null) {
+            if (logoRequest != null && appleArt != null) {
                 val aspect = appleArt.logoAspect.coerceIn(0.4f, 6f)
                 AsyncImage(
-                    model = logo,
+                    model = logoRequest,
                     contentDescription = name,
                     contentScale = ContentScale.Fit,
                     onSuccess = { logoShown = true },

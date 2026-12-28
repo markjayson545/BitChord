@@ -224,11 +224,15 @@ fun TvCard(
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val perf = LocalTvPerformance.current
-    var dominantColor by remember(artworkUrl) {
-        mutableStateOf(artworkUrl?.let { cardColorCache.get(it) } ?: Color(0xFF2C2D31))
+    val staticFooter = perf.reduceDynamicBlur
+    var dominantColor by remember(artworkUrl, staticFooter) {
+        mutableStateOf(
+            if (staticFooter) Color(0xFF2C2D31)
+            else artworkUrl?.let { cardColorCache.get(it) } ?: Color(0xFF2C2D31),
+        )
     }
     val scope = rememberCoroutineScope()
-    val footer = if (perf.reduceAnimation) {
+    val footer = if (perf.reduceAnimation || staticFooter) {
         null
     } else {
         animateColorAsState(
@@ -264,8 +268,8 @@ fun TvCard(
                 TvArtwork(
                     url = artworkUrl,
                     shape = RectangleShape,
-                    px = 320,
-                    onImageLoaded = { img ->
+                    px = if (perf.isLowRam) 240 else 320,
+                    onImageLoaded = if (staticFooter) null else { img ->
                         if (artworkUrl != null && cardColorCache.get(artworkUrl) == null) {
                             scope.launch(Dispatchers.Default) {
                                 runCatching { extractDominantColor(img) }.getOrNull()?.let { extracted ->

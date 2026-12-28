@@ -2,11 +2,20 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
+import compress from '@fastify/compress';
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import { GuestDb } from './guestDb.js';
-import { InnertubeClient, pickPlaylistSuggestions, suggestionNameKey } from './innertube.js';
+import {
+  InnertubeClient,
+  filterMusicOnlyBrowse,
+  filterMusicOnlySearchPage,
+  filterMusicOnlyShelves,
+  filterMusicOnlySuggestions,
+  pickPlaylistSuggestions,
+  suggestionNameKey,
+} from './innertube.js';
 import { KaraokeServerClient } from './karaokeServer.js';
 import { LruCache } from './lru.js';
 import { LyricsService } from './lyrics.js';
@@ -88,6 +97,10 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
   const app = Fastify({ logger: false });
   const forYouCache = new LruCache<TrackDto[]>(64, 3 * 60_000);
   await app.register(cors, { origin: true });
+  await app.register(compress, {
+    encodings: ['br', 'gzip', 'deflate'],
+    threshold: 1024,
+  });
   await app.register(websocket);
 
   // ---- Health & State ---------------------------------------------------------
@@ -104,14 +117,9 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
   });
 
   app.get('/api/guest/state', async () => {
-    const state = hub.getState();
-    if (karaoke.enabled && state.queue.length > 0) {
-      state.queue = await karaoke.annotateTracks(state.queue);
-    }
-    if (karaoke.enabled && state.nowPlaying) {
-      state.nowPlaying = (await karaoke.annotateTracks([state.nowPlaying]))[0];
-    }
-    return state;
+    // No karaoke annotation here: the WS guest_state broadcasts never carried
+    // it either, and awaiting a HEAD per queue item delayed first paint.
+    return hub.getState();
   });
 
   // ---- Search & Browse --------------------------------------------------------
@@ -119,7 +127,11 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
     const q = (req.query.q ?? '').trim();
     if (!q) return { queries: [], items: [] };
     try {
-      const res = await innertube.searchSuggestions(q);
+      const preferMusicOnly = hub.getPreferMusicOnly();
+      const raw = await innertube.searchSuggestions(q);
+      const res = preferMusicOnly
+        ? filterMusicOnlySuggestions(raw)
+        : { queries: [...raw.queries], items: [...raw.items] };
       if (karaoke.enabled) {
         const songIds = res.items.filter((i) => i.videoId).map((i) => i.videoId!);
         const flags = await Promise.all(songIds.map((id) => karaoke.isReady(id)));
@@ -139,14 +151,22 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
   }>('/api/guest/search', async (req, reply) => {
     const q = (req.query.q ?? '').trim();
     const token = req.query.token?.trim() || undefined;
+    const preferMusicOnly = hub.getPreferMusicOnly();
     const rawFilter = (req.query.filter ?? 'all').toLowerCase();
     const validFilters: SearchFilter[] = ['all', 'songs', 'videos', 'albums', 'artists', 'playlists'];
-    const filter: SearchFilter = validFilters.includes(rawFilter as SearchFilter)
+    let filter: SearchFilter = validFilters.includes(rawFilter as SearchFilter)
       ? (rawFilter as SearchFilter)
       : 'all';
     if (!q && !token) return { items: [], continuation: null };
+    if (preferMusicOnly && filter === 'videos') {
+      if (token) return { items: [], continuation: null };
+      filter = 'songs';
+    }
     try {
-      const page = await innertube.search(q, filter, token);
+      const rawPage = await innertube.search(q, filter, token);
+      const page = preferMusicOnly
+        ? filterMusicOnlySearchPage(rawPage)
+        : { ...rawPage, items: [...rawPage.items], sections: rawPage.sections ? [...rawPage.sections] : undefined };
       if (karaoke.enabled && (filter === 'all' || filter === 'songs' || filter === 'videos')) {
         const songIds = Array.from(
           new Set([
@@ -180,7 +200,11 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
     const id = (req.query.id ?? '').trim();
     if (!id) return reply.status(400).send({ error: 'Missing browse id' });
     try {
-      const page = await innertube.browse(id, req.query.params?.trim() || undefined);
+      const preferMusicOnly = hub.getPreferMusicOnly();
+      const rawPage = await innertube.browse(id, req.query.params?.trim() || undefined);
+      const page = preferMusicOnly
+        ? filterMusicOnlyBrowse(rawPage)
+        : { ...rawPage, tracks: [...rawPage.tracks], shelves: rawPage.shelves ? [...rawPage.shelves] : undefined };
       page.tracks = await karaoke.annotateTracks(page.tracks);
       if (karaoke.enabled && page.shelves) {
         const songIds = Array.from(
@@ -204,8 +228,14 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
   });
 
   // ---- BitChord Suggestive Algorithm (Personalized + Room/Global Popular) -----
-  app.get<{ Querystring: { guestId?: string } }>('/api/guest/suggestions', async (req) => {
+  app.get<{ Querystring: { guestId?: string; part?: string } }>('/api/guest/suggestions', async (req) => {
+    // part=core returns the fast, cache-friendly shelves first; part=radio
+    // returns the slow seed-based lists. No part keeps the legacy full payload.
+    const part = req.query.part === 'core' || req.query.part === 'radio' ? req.query.part : undefined;
+    const wantCore = part !== 'radio';
+    const wantRadio = part !== 'core';
     const s = hub.getState();
+    const preferMusicOnly = s.preferMusicOnly;
     const seedQueue: TrackDto[] = [];
     if (s.nowPlaying) seedQueue.push(s.nowPlaying);
     for (const q of s.queue) {
@@ -255,28 +285,41 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
       shelves,
       moods,
     ] = await Promise.all([
-      fetchForYou(),
-      innertube.popularCharts().catch(() => ({
-        trendingTracks: [] as TrackDto[],
-        topArtists: [],
-        chartPlaylists: [],
-        newAlbums: [],
-      })),
-      seedQueue.length > 0
+      wantRadio ? fetchForYou() : Promise.resolve([] as TrackDto[]),
+      wantCore
+        ? innertube.popularCharts().catch(() => ({
+            trendingTracks: [] as TrackDto[],
+            topArtists: [],
+            chartPlaylists: [],
+            newAlbums: [],
+          }))
+        : Promise.resolve({
+            trendingTracks: [] as TrackDto[],
+            topArtists: [],
+            chartPlaylists: [],
+            newAlbums: [],
+          }),
+      wantRadio && seedQueue.length > 0
         ? pickPlaylistSuggestions(seedQueue, (vid) => innertube.radio(vid)).catch(() => [])
-        : Promise.resolve([]),
-      s.nowPlaying?.videoId
+        : Promise.resolve([] as TrackDto[]),
+      wantRadio && s.nowPlaying?.videoId
         ? innertube
             .radio(s.nowPlaying.videoId)
             .then((list) => list.filter((t) => !excludeIds.has(t.videoId)).slice(0, 14))
             .catch(() => [])
+        : Promise.resolve([] as TrackDto[]),
+      wantCore ? innertube.quickPicks(excludeIds).catch(() => []) : Promise.resolve([] as TrackDto[]),
+      wantCore
+        ? innertube.discoverShelves(s.nowPlaying, topArtists, personalizedFor).catch(() => [])
         : Promise.resolve([]),
-      innertube.quickPicks(excludeIds).catch(() => []),
-      innertube.discoverShelves(s.nowPlaying, topArtists, personalizedFor).catch(() => []),
-      innertube.moodGenres().catch(() => []),
+      wantCore ? innertube.moodGenres().catch(() => []) : Promise.resolve([]),
     ]);
 
-    const singAgainRaw = guestHistory.filter((t) => !excludeIds.has(t.videoId)).slice(0, 12);
+    const singAgainRaw = wantCore
+      ? guestHistory
+          .filter((t) => !excludeIds.has(t.videoId) && (!preferMusicOnly || !t.isVideo))
+          .slice(0, 12)
+      : [];
 
     const popularRaw: TrackDto[] = [];
     const seenPopularIds = new Set<string>(excludeIds);
@@ -291,8 +334,8 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
       if (popularRaw.length >= 16) break;
     }
 
-    // Include video trending items only if audio-only pool was thin.
-    if (popularRaw.length < 8) {
+    // Include video trending items only when music-only is OFF and audio pool was thin.
+    if (!preferMusicOnly && popularRaw.length < 8) {
       for (const track of charts.trendingTracks) {
         if (track.isPodcast) continue;
         const nameKey = suggestionNameKey(track);
@@ -304,14 +347,17 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
       }
     }
 
+    const filterList = (list: TrackDto[]) => (preferMusicOnly ? list.filter((t) => !t.isVideo) : list);
+    const visibleShelves = preferMusicOnly ? filterMusicOnlyShelves(shelves) : shelves;
+
     const [forYou, singAgain, popular, queueSuggestions, relatedNowPlaying, quickPicks] =
       await Promise.all([
-        karaoke.annotateTracks(forYouRaw),
+        karaoke.annotateTracks(filterList(forYouRaw)),
         karaoke.annotateTracks(singAgainRaw),
         karaoke.annotateTracks(popularRaw),
-        karaoke.annotateTracks(queueSuggestionsRaw),
-        karaoke.annotateTracks(relatedRaw),
-        karaoke.annotateTracks(quickPicksRaw),
+        karaoke.annotateTracks(filterList(queueSuggestionsRaw)),
+        karaoke.annotateTracks(filterList(relatedRaw)),
+        karaoke.annotateTracks(filterList(quickPicksRaw)),
       ]);
 
     return {
@@ -323,30 +369,46 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
       queueSuggestions,
       relatedNowPlaying,
       quickPicks,
-      shelves,
+      shelves: visibleShelves,
       moods,
     };
   });
 
   // ---- Lyrics & Apple Music-style Preview -------------------------------------
   app.get<{
-    Querystring: { videoId?: string; title?: string; artist?: string; durationMs?: string; album?: string };
+    Querystring: {
+      videoId?: string;
+      title?: string;
+      artist?: string;
+      durationMs?: string;
+      album?: string;
+      isVideo?: string;
+    };
   }>('/api/guest/lyrics', async (req, reply) => {
     const title = (req.query.title ?? '').trim();
     const artist = (req.query.artist ?? '').trim();
     if (!title) return reply.status(400).send({ error: 'Missing title' });
     const durationMs = req.query.durationMs ? Number.parseInt(req.query.durationMs, 10) : undefined;
+    const isVideo = req.query.isVideo === '1' || req.query.isVideo === 'true';
     return lyrics.lookup({
       videoId: req.query.videoId?.trim() || undefined,
       title,
       artist,
       durationMs: Number.isFinite(durationMs) ? durationMs : undefined,
       album: req.query.album?.trim() || undefined,
+      isVideo,
     });
   });
 
   app.get<{
-    Querystring: { videoId?: string; title?: string; artist?: string; durationMs?: string; album?: string };
+    Querystring: {
+      videoId?: string;
+      title?: string;
+      artist?: string;
+      durationMs?: string;
+      album?: string;
+      isVideo?: string;
+    };
   }>('/api/guest/preview', async (req, reply) => {
     const title = (req.query.title ?? '').trim();
     const artist = (req.query.artist ?? '').trim();
@@ -355,10 +417,11 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
     const dur = Number.isFinite(durationMs) ? durationMs : undefined;
     const videoId = req.query.videoId?.trim() || undefined;
     const album = req.query.album?.trim() || undefined;
+    const isVideo = req.query.isVideo === '1' || req.query.isVideo === 'true';
 
     const [previewRes, lyricsRes] = await Promise.all([
       preview.lookup({ videoId, title, artist, durationMs: dur }),
-      lyrics.lookup({ videoId, title, artist, durationMs: dur, album }),
+      lyrics.lookup({ videoId, title, artist, durationMs: dur, album, isVideo }),
     ]);
     return { preview: previewRes, lyrics: lyricsRes };
   });
@@ -567,12 +630,28 @@ export async function buildServer(deps: ServerDeps = {}): Promise<{ app: Fastify
     ].find((p) => fs.existsSync(p));
 
   if (distDir && fs.existsSync(distDir)) {
-    await app.register(fastifyStatic, { root: distDir, prefix: '/' });
+    await app.register(fastifyStatic, {
+      root: distDir,
+      prefix: '/',
+      // We set Cache-Control ourselves in setHeaders below; stop
+      // @fastify/static from overwriting it with its max-age=0 default.
+      cacheControl: false,
+      setHeaders(res, filePath) {
+        // Vite emits content-hashed filenames under /assets/, so they can be
+        // cached forever; index.html must revalidate to pick up new deploys.
+        if (filePath.includes('/assets/') || filePath.includes('\\assets\\')) {
+          res.setHeader('cache-control', 'public, max-age=31536000, immutable');
+        } else {
+          res.setHeader('cache-control', 'public, max-age=0');
+        }
+      },
+    });
     app.setNotFoundHandler((req, reply) => {
       if (req.url.startsWith('/api/') || req.url.startsWith('/ws/')) {
         return reply.status(404).send({ error: 'Not found' });
       }
-      return reply.sendFile('index.html');
+      reply.header('cache-control', 'public, max-age=0');
+      return reply.sendFile('index.html', { cacheControl: false });
     });
   } else {
     app.setNotFoundHandler((_req, reply) => reply.status(404).send({ error: 'Not found' }));

@@ -82,6 +82,10 @@ object TvRefreshRateController {
         try {
             val window = activity.window ?: return
             val lp = window.attributes ?: WindowManager.LayoutParams()
+            // Avoid expensive reflection / SurfaceControl IPC when already at system default.
+            if (pref == TvRefreshRatePreference.SYSTEM_AUTO && lp.preferredDisplayModeId == 0) {
+                return
+            }
             val caps = _capabilities.value
 
             // Find best matching mode or scan all supported modes for >=119Hz

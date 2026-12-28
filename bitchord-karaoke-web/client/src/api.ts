@@ -139,17 +139,26 @@ export async function fetchGuestState(): Promise<TvStateSnapshot> {
   return res.json();
 }
 
-export async function fetchSuggestions(): Promise<SuggestionsResponse> {
-  const res = await fetch(`/api/guest/suggestions?guestId=${encodeURIComponent(getGuestId())}`, {
+export async function fetchSuggestions(
+  part?: 'core' | 'radio',
+  signal?: AbortSignal,
+): Promise<SuggestionsResponse> {
+  const params = new URLSearchParams({ guestId: getGuestId() });
+  if (part) params.set('part', part);
+  const res = await fetch(`/api/guest/suggestions?${params.toString()}`, {
     credentials: 'same-origin',
     headers: authHeaders(),
+    signal,
   });
   if (!res.ok) throw new Error('Failed to load suggestions');
   return res.json();
 }
 
-export async function fetchSearchSuggestions(q: string): Promise<SearchSuggestionsResponse> {
-  const res = await fetch(`/api/guest/search/suggest?q=${encodeURIComponent(q)}`);
+export async function fetchSearchSuggestions(
+  q: string,
+  signal?: AbortSignal,
+): Promise<SearchSuggestionsResponse> {
+  const res = await fetch(`/api/guest/search/suggest?q=${encodeURIComponent(q)}`, { signal });
   if (!res.ok) return { queries: [], items: [] };
   return res.json();
 }
@@ -158,23 +167,31 @@ export async function fetchSearch(
   q: string,
   filter: SearchFilter = 'all',
   token?: string | null,
+  signal?: AbortSignal,
 ): Promise<SearchPageResponse> {
   const params = new URLSearchParams({ q, filter });
   if (token) params.set('token', token);
-  const res = await fetch(`/api/guest/search?${params.toString()}`);
+  const res = await fetch(`/api/guest/search?${params.toString()}`, { signal });
   if (!res.ok) throw new Error('Search failed');
   return res.json();
 }
 
-export async function fetchBrowse(id: string, params?: string): Promise<BrowseResponse> {
+export async function fetchBrowse(
+  id: string,
+  params?: string,
+  signal?: AbortSignal,
+): Promise<BrowseResponse> {
   const qs = new URLSearchParams({ id });
   if (params) qs.set('params', params);
-  const res = await fetch(`/api/guest/browse?${qs.toString()}`);
+  const res = await fetch(`/api/guest/browse?${qs.toString()}`, { signal });
   if (!res.ok) throw new Error('Could not open page');
   return res.json();
 }
 
-export async function fetchLyrics(track: TrackDto): Promise<LyricsResultDto> {
+export async function fetchLyrics(
+  track: TrackDto,
+  signal?: AbortSignal,
+): Promise<LyricsResultDto> {
   const qs = new URLSearchParams({
     videoId: track.videoId,
     title: track.title,
@@ -182,12 +199,16 @@ export async function fetchLyrics(track: TrackDto): Promise<LyricsResultDto> {
   });
   if (track.durationMs) qs.set('durationMs', String(track.durationMs));
   if (track.album) qs.set('album', track.album);
-  const res = await fetch(`/api/guest/lyrics?${qs.toString()}`);
+  if (track.isVideo) qs.set('isVideo', '1');
+  const res = await fetch(`/api/guest/lyrics?${qs.toString()}`, { signal });
   if (!res.ok) return { syncType: 'none', lines: [] };
   return res.json();
 }
 
-export async function fetchPreview(track: TrackDto): Promise<PreviewResponse> {
+export async function fetchPreview(
+  track: TrackDto,
+  signal?: AbortSignal,
+): Promise<PreviewResponse> {
   const qs = new URLSearchParams({
     videoId: track.videoId,
     title: track.title,
@@ -195,7 +216,8 @@ export async function fetchPreview(track: TrackDto): Promise<PreviewResponse> {
   });
   if (track.durationMs) qs.set('durationMs', String(track.durationMs));
   if (track.album) qs.set('album', track.album);
-  const res = await fetch(`/api/guest/preview?${qs.toString()}`);
+  if (track.isVideo) qs.set('isVideo', '1');
+  const res = await fetch(`/api/guest/preview?${qs.toString()}`, { signal });
   if (!res.ok) return { preview: null, lyrics: { syncType: 'none', lines: [] } };
   return res.json();
 }

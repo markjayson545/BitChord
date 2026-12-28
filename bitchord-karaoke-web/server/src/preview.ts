@@ -111,6 +111,7 @@ export class PreviewService {
   private readonly cache = new LruCache<AudioPreviewDto | null>(400, 6 * 3600_000);
   private readonly streamCache = new LruCache<ResolvedAudioStream>(200, 30 * 60_000);
   private readonly clipCache = new LruCache<BufferedPreviewClip>(16, 15 * 60_000);
+  private readonly pendingClips = new Map<string, Promise<BufferedPreviewClip | null>>();
 
   invalidateYoutubeAudio(videoId: string): void {
     const id = videoId.trim();
@@ -123,6 +124,20 @@ export class PreviewService {
    * trimmed cleanly on a complete `mdat` box boundary so any browser Range seek succeeds with 206.
    */
   async getYoutubePreviewClip(videoId: string): Promise<BufferedPreviewClip | null> {
+    const cleanId = videoId.trim();
+    if (!isValidVideoId(cleanId)) return null;
+    const cached = this.clipCache.get(cleanId);
+    if (cached) return cached;
+    const inFlight = this.pendingClips.get(cleanId);
+    if (inFlight) return inFlight;
+    const promise = this.downloadYoutubePreviewClip(cleanId).finally(() => {
+      this.pendingClips.delete(cleanId);
+    });
+    this.pendingClips.set(cleanId, promise);
+    return promise;
+  }
+
+  private async downloadYoutubePreviewClip(videoId: string): Promise<BufferedPreviewClip | null> {
     const cleanId = videoId.trim();
     if (!isValidVideoId(cleanId)) return null;
     const cached = this.clipCache.get(cleanId);
@@ -246,11 +261,23 @@ export class PreviewService {
     durationMs?: number;
   }): Promise<AudioPreviewDto | null> {
     if (params.videoId && isValidVideoId(params.videoId)) {
-      const clip = await this.getYoutubePreviewClip(params.videoId);
-      if (clip) {
+      const cleanId = params.videoId.trim();
+      const cachedClip = this.clipCache.get(cleanId);
+      if (cachedClip) {
         return {
-          previewUrl: `/api/guest/preview/stream?videoId=${encodeURIComponent(params.videoId.trim())}`,
-          durationMs: clip.durationMs ?? params.durationMs,
+          previewUrl: `/api/guest/preview/stream?videoId=${encodeURIComponent(cleanId)}`,
+          durationMs: cachedClip.durationMs ?? params.durationMs,
+          syncedWithLyrics: true,
+        };
+      }
+      // Resolve the stream URL only; the ~1MB clip download happens lazily
+      // when the client actually requests the stream endpoint, so opening
+      // the preview sheet no longer waits on it.
+      const stream = await this.resolveYoutubeAudio(cleanId);
+      if (stream) {
+        return {
+          previewUrl: `/api/guest/preview/stream?videoId=${encodeURIComponent(cleanId)}`,
+          durationMs: stream.durationMs ?? params.durationMs,
           syncedWithLyrics: true,
         };
       }

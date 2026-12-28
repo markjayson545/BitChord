@@ -128,10 +128,22 @@ export function hashGuestToken(token: string): string {
 export class GuestDb {
   private data: GuestDbData;
   private readonly tokenIndex = new Map<string, string>(); // tokenHash -> guestId
+  private lastQueueSignature = '';
 
   constructor(private readonly dbPath: string | null = null) {
     this.data = this.loadFromDisk();
     this.rebuildTokenIndex();
+    if (this.data.lastQueue) this.lastQueueSignature = GuestDb.queueSignature(this.data.lastQueue);
+  }
+
+  private static queueSignature(snapshot: PersistedQueueSnapshot): string {
+    return JSON.stringify([
+      snapshot.deviceName ?? '',
+      snapshot.currentIndex,
+      snapshot.nowPlaying?.videoId ?? '',
+      snapshot.nowPlaying?.title ?? '',
+      snapshot.queue.map((q) => [q.videoId, q.index, q.tier]),
+    ]);
   }
 
   private loadFromDisk(): GuestDbData {
@@ -207,12 +219,15 @@ export class GuestDb {
       const existing = this.verifyToken(cleanToken);
       if (existing) {
         existing.lastSeenAtMs = now;
-        if (cleanName) {
+        const nameChanged = Boolean(cleanName) && cleanName !== existing.guestName;
+        if (nameChanged) {
           existing.guestName = cleanName;
           this.data.guestNames[existing.guestId] = cleanName;
           this.updateOwnerName(existing.guestId, cleanName, false);
+          // Only persist when the name actually changed; a plain session
+          // resume (every page load) otherwise rewrites the whole DB file.
+          this.flush();
         }
-        this.flush();
         return { session: { ...existing }, token: cleanToken, isNew: false };
       }
     }
@@ -261,14 +276,15 @@ export class GuestDb {
   setGuestName(guestId: string, guestName: string): void {
     const cleanName = guestName.trim().slice(0, 24);
     if (!cleanName) return;
+    const nameChanged = this.data.guestNames[guestId] !== cleanName;
     this.data.guestNames[guestId] = cleanName;
     const session = this.data.sessions[guestId];
     if (session) {
       session.guestName = cleanName;
       session.lastSeenAtMs = Date.now();
     }
-    this.updateOwnerName(guestId, cleanName, false);
-    this.flush();
+    const ownersChanged = this.updateOwnerName(guestId, cleanName, false);
+    if (nameChanged || ownersChanged) this.flush();
   }
 
   getOwnership(videoId: string): TrackOwnershipRecord | undefined {
@@ -333,6 +349,11 @@ export class GuestDb {
   }
 
   saveLastQueue(snapshot: PersistedQueueSnapshot): void {
+    const signature = GuestDb.queueSignature(snapshot);
+    // TV state ticks arrive continuously; skip the synchronous whole-file
+    // rewrite when the queue snapshot is unchanged.
+    if (signature === this.lastQueueSignature && this.data.lastQueue) return;
+    this.lastQueueSignature = signature;
     this.data.lastQueue = snapshot;
     this.flush();
   }

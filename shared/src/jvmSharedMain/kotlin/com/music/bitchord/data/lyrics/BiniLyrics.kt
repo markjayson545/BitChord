@@ -49,47 +49,80 @@ object BiniLyrics {
      * than describe it.
      */
     internal suspend fun identify(
+        query: LyricsQuery,
+        isrc: String? = null,
+    ): Hit? = withContext(Dispatchers.IO) {
+        if (!isrc.isNullOrBlank()) {
+            val url = BASE.toHttpUrl().newBuilder()
+                .addQueryParameter("isrc", isrc)
+                .build()
+            val body = lyricsGet(url.toString()) ?: return@withContext null
+            val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
+                ?: return@withContext null
+            return@withContext response.results.orEmpty().firstOrNull { !it.lyricsUrl.isNullOrBlank() }
+                ?: response.results.orEmpty().firstOrNull()
+        }
+
+        for ((variantTitle, variantArtist) in query.queryVariants()) {
+            val url = BASE.toHttpUrl().newBuilder()
+                .addQueryParameter("track", variantTitle)
+                .addQueryParameter("artist", variantArtist)
+                .apply {
+                    if (!query.album.isNullOrBlank()) addQueryParameter("album", query.album)
+                    val seconds = query.durationMs / 1000
+                    if (seconds > 0) addQueryParameter("duration", seconds.toString())
+                }
+                .build()
+
+            // A miss is a 404 here rather than an empty result set, which
+            // [lyricsGet] already turns into a null.
+            val body = lyricsGet(url.toString()) ?: continue
+            val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
+                ?: continue
+            val results = response.results.orEmpty()
+            best(results, query.rawTitle, query.searchArtist, query.durationMs, query.album)?.let {
+                return@withContext it
+            }
+        }
+        null
+    }
+
+    internal suspend fun identify(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
         isrc: String? = null,
-    ): Hit? = withContext(Dispatchers.IO) {
-        val url = BASE.toHttpUrl().newBuilder()
-            .apply {
-                if (!isrc.isNullOrBlank()) {
-                    // Nothing else is worth sending: the recording is named, and
-                    // a title alongside it could only ever disagree with it.
-                    addQueryParameter("isrc", isrc)
-                } else {
-                    addQueryParameter("track", title)
-                    addQueryParameter("artist", artist)
-                    if (!album.isNullOrBlank()) addQueryParameter("album", album)
-                    val seconds = durationMs / 1000
-                    if (seconds > 0) addQueryParameter("duration", seconds.toString())
-                }
-            }
-            .build()
-
-        // A miss is a 404 here rather than an empty result set, which
-        // [lyricsGet] already turns into a null.
-        val body = lyricsGet(url.toString()) ?: return@withContext null
-        val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
-            ?: return@withContext null
-        val results = response.results.orEmpty()
-        if (!isrc.isNullOrBlank()) results.firstOrNull() else best(results, title, artist, durationMs)
-    }
+    ): Hit? = identify(LyricsQuery.from(title, artist, album, durationMs), isrc)
 
     /**
      * The search by name can put a different recording first. So a hit is taken only if it
-     * passes the checks in [LrcRed.best].
+     * passes [LyricsMatch.pickBest], preferring entries that actually carry a [Hit.lyricsUrl].
      */
-    fun best(results: List<Hit>, title: String, artist: String, durationMs: Long): Hit? {
-        val asLrcRed = results.map {
-            LrcRed.Hit(isrc = it.isrc, title = it.trackName, artist = it.artistName, duration = it.duration?.toDouble())
+    fun best(
+        results: List<Hit>,
+        title: String,
+        artist: String,
+        durationMs: Long,
+        album: String? = null,
+    ): Hit? {
+        val withUrl = results.filter { !it.lyricsUrl.isNullOrBlank() }
+        val pool = withUrl.ifEmpty { results }
+        return LyricsMatch.pickBest(
+            items = pool,
+            wantedTitle = title,
+            wantedArtist = artist,
+            durationMs = durationMs,
+            album = album,
+            durationToleranceSec = 3.0,
+        ) { hit ->
+            LyricsMatch.Candidate(
+                title = hit.trackName,
+                artist = hit.artistName,
+                album = hit.albumName,
+                durationSec = hit.duration?.toDouble(),
+            )
         }
-        val match = LrcRed.best(asLrcRed, title, artist, durationMs) ?: return null
-        return results.firstOrNull { it.isrc == match.isrc }
     }
 
     /**
@@ -99,13 +132,22 @@ object BiniLyrics {
      */
     suspend fun lyricsFor(
         hit: Hit,
+        durationMs: Long = 0L,
         get: suspend (String) -> String? = { lyricsGet(it) },
     ): Match? = withContext(Dispatchers.IO) {
         val document = hit.lyricsUrl?.takeIf { it.isNotBlank() } ?: return@withContext null
         val ttml = get(document) ?: return@withContext null
-        val lines = TtmlLyrics.parse(ttml).takeIf { it.isNotEmpty() } ?: return@withContext null
-        Match(hit.isrc?.takeIf { it.isNotBlank() }, lines)
+        val parsed = TtmlLyrics.parseDocument(ttml)
+        if (parsed.lines.isEmpty()) return@withContext null
+        if (!LyricsMatch.matchesBodyDuration(parsed.bodyDurationMs, durationMs)) return@withContext null
+        Match(hit.isrc?.takeIf { it.isNotBlank() }, parsed.lines)
     }
+
+    suspend fun lyrics(
+        query: LyricsQuery,
+        isrc: String? = null,
+        get: suspend (String) -> String? = { lyricsGet(it) },
+    ): Match? = identify(query, isrc)?.let { lyricsFor(it, if (isrc.isNullOrBlank()) query.durationMs else 0L, get) }
 
     suspend fun lyrics(
         title: String,
@@ -114,7 +156,7 @@ object BiniLyrics {
         album: String? = null,
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
-    ): Match? = identify(title, artist, durationMs, album, isrc)?.let { lyricsFor(it, get) }
+    ): Match? = lyrics(LyricsQuery.from(title, artist, album, durationMs), isrc, get)
 
     @Serializable
     data class Response(

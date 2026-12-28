@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react
 import { AnimatePresence, motion, type PanInfo } from 'framer-motion';
 import { Check, ListEnd, ListPlus, Loader2, Mic2, Pause, Play, Trash2, Volume2, X } from 'lucide-react';
 import { fetchPreview } from '../api';
+import { sizedThumb } from '../thumb';
 import type { TrackLimitState } from '../playLimits';
 import type { AudioPreviewDto, LyricsResultDto, QueueItemDto, TrackDto } from '../types';
 import { BitChordLyricsView } from './BitChordLyricsView';
@@ -61,6 +62,7 @@ export function SongPreviewSheet({
       return;
     }
     let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setPreview(null);
     setLyrics({ syncType: 'none', lines: [] });
@@ -71,7 +73,7 @@ export function SongPreviewSheet({
     setDurationSec(track.durationMs && track.durationMs > 0 ? track.durationMs / 1000 : 30);
     setDone(null);
 
-    fetchPreview(track)
+    fetchPreview(track, controller.signal)
       .then((res) => {
         if (!active) return;
         setPreview(res.preview);
@@ -86,6 +88,7 @@ export function SongPreviewSheet({
 
     return () => {
       active = false;
+      controller.abort();
       audioRef.current?.pause();
     };
   }, [track]);
@@ -196,7 +199,7 @@ export function SongPreviewSheet({
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - previewProgress / 100);
 
-  const artwork = preview?.artworkUrl ?? track?.thumbnailUrl;
+  const artwork = sizedThumb(preview?.artworkUrl ?? track?.thumbnailUrl, 288);
   const isPreviewSynced =
     Boolean(preview?.syncedWithLyrics) &&
     (lyrics.syncType === 'syllable' || lyrics.syncType === 'line');

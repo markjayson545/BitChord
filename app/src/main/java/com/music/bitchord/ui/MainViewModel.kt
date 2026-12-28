@@ -124,7 +124,11 @@ enum class SearchSource { YOUTUBE, LIBRARY, ADDONS }
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val authStore = AuthStore(app)
+    private val authStore = if (com.music.bitchord.BitChordApplication.authStoreReady) {
+        com.music.bitchord.BitChordApplication.authStore
+    } else {
+        AuthStore(app)
+    }
 
     // Process-wide, so the playback service offers Like on the same tracks.
     private val _signedIn = SignedIn.state(app)
@@ -143,6 +147,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Titles already on screen, so a later page can't repeat a shelf. */
     private val homeSeenTitles = mutableSetOf<String>()
+
+    /** Buffered supplement shelves, declared ahead of [init] because [loadHome] runs synchronously. */
+    private val pendingSupplementShelves = ArrayList<HomeShelf>()
+    private var supplementFlushJob: Job? = null
 
     /**
      * YouTube Music's chips across the top of Home (Energize, Workout,
@@ -390,6 +398,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val artist: String,
         val durationMs: Long,
         val album: String?,
+        val isVideo: Boolean = false,
     )
 
     private var currentLyricsRequest: LyricsRequest? = null
@@ -421,6 +430,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         durationMs: Long,
         album: String? = null,
         localUri: String? = null,
+        isVideo: Boolean = false,
     ) {
         val sources = if (AppSettings.syncedLyrics.value) {
             AppSettings.lyricsSources.value
@@ -428,7 +438,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             emptySet()
         }
         val key = lyricsLookupKey(
-            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+            videoId, sources, AppSettings.lyricsSourceOrder.value,
+            AppSettings.prioritizeSyllableSync.value, isVideo,
         )
         if (lyricsFor == key) return
         // The duration lands a beat after the track, and a database match needs
@@ -438,11 +449,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // dropped as a duplicate, and leave the track marked as being looked up
         // by nobody — which is what left a paused track loading for ever, since
         // pausing is when the duration is most likely to arrive a frame late.
-        if (localUri == null && durationMs <= 0L) return
+        if (localUri == null && !isVideo && durationMs <= 0L) return
         lyricsFor = key
         lyricsGeneration += 1
         val generation = lyricsGeneration
-        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album)
+        currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album, isVideo)
         selectedLyricsSource = null
         manualLyricsJobs.values.forEach(Job::cancel)
         manualLyricsJobs.clear()
@@ -482,7 +493,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     embeddedPlain = embedded
                 }
             }
-            if (durationMs <= 0L) {
+            if (durationMs <= 0L && !isVideo) {
                 // Duration arrives a beat after the track does; wait for it.
                 lyricsFor = null
                 return@launch
@@ -490,6 +501,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val found = LyricsRepository.lyrics(
                 videoId, title, artist, durationMs, album, sources,
                 AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+                isVideo = isVideo,
                 onSourceStarted = { source -> providerStarted(generation, source) },
                 onSourceResult = { source, result ->
                     providerFinished(generation, source, result)
@@ -551,6 +563,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 sources = setOf(source),
                 order = listOf(source),
                 prioritizeSyllableSync = false,
+                isVideo = request.isVideo,
                 onSourceStarted = { provider -> providerStarted(generation, provider) },
                 onSourceResult = { provider, result ->
                     providerFinished(generation, provider, result)
@@ -1610,9 +1623,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * showing it a moment out of date.
      */
     private var libraryStale = false
+    private var libraryLoading = false
+    private var historyLoadedAtMs = 0L
 
     /** Call when the library tab becomes visible. */
     fun onLibraryShown() {
+        if (_signedIn.value && _library.value !is UiState.Success && !libraryLoading) {
+            loadLibrary()
+        }
         loadPlaylists()
         if (!libraryStale) return
         libraryStale = false
@@ -1628,9 +1646,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // and the dozen-odd artwork browses after it went out at launch with
         // Home's own requests, to the same host, for a page not yet opened.
         if (_signedIn.value) {
-            loadLibrary()
-            loadAccount()
-            loadPlaylists()
+            if (staggerColdBootNetwork) {
+                // Keep Home's initial feed uncontested on low-spec TV hardware;
+                // Library and Playlists load lazily when Library is opened (see [onLibraryShown]).
+                viewModelScope.launch {
+                    delay(800L)
+                    if (_signedIn.value) loadAccount()
+                }
+            } else {
+                loadLibrary()
+                loadAccount()
+                loadPlaylists()
+            }
         }
         // Resume or roll back an account switch that died mid-flight.
         recoverPendingAccountTransition()
@@ -1676,6 +1703,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .collect { reloadRemoteDetail(com.music.bitchord.data.smb.SmbConfig.BROWSE_ID) }
         }
         viewModelScope.launch {
+            if (staggerColdBootNetwork) delay(5_000L)
             // A leftover APK only means "Install Now" for the session that
             // downloaded it — see AppUpdateChecker.clearCache.
             AppUpdateChecker.clearCache(getApplication())
@@ -1914,9 +1942,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // out: it has its own skeleton at the head of the page rather than the
         // one at the tail.
         _homePendingShelves.value = 1 + YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.size
-        loadTopPicks(identity, rebuild = false)
+        pendingSupplementShelves.clear()
+        supplementFlushJob?.cancel()
+        supplementFlushJob = null
+        if (topPicksEnabled) {
+            loadTopPicks(identity, rebuild = false)
+        }
         viewModelScope.launch {
-            launch {
+            if (staggerColdBootNetwork) {
+                // Sequence secondary feeds after the primary Home response so
+                // cold boot never floods youtubei with parallel requests.
                 try {
                     YtMusicRepository.home()
                         .onSuccess { feed ->
@@ -1933,29 +1968,78 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 } finally {
                     homeShelfRequestSettled(identity, generation)
                 }
-            }
-            if (_signedIn.value) {
-                launch {
-                    YtMusicRepository.homeRecentlyPlayed()
-                        .onSuccess { shelf ->
-                            if (isCurrentHomeLoad(identity, generation)) {
-                                _homeRecentlyPlayedLoading.value = false
-                                shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
+                if (!isCurrentHomeLoad(identity, generation)) return@launch
+                if (_signedIn.value) {
+                    launch {
+                        YtMusicRepository.homeRecentlyPlayed()
+                            .onSuccess { shelf ->
+                                if (isCurrentHomeLoad(identity, generation)) {
+                                    _homeRecentlyPlayedLoading.value = false
+                                    shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
+                                }
                             }
-                        }
-                        .onFailure {
-                            if (isCurrentHomeLoad(identity, generation)) _homeRecentlyPlayedLoading.value = false
-                        }
+                            .onFailure {
+                                if (isCurrentHomeLoad(identity, generation)) _homeRecentlyPlayedLoading.value = false
+                            }
+                    }
                 }
-            }
-            YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.forEach { browseId ->
-                launch {
+                for (browseId in YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS) {
+                    if (!isCurrentHomeLoad(identity, generation)) break
                     try {
                         YtMusicRepository.homeSupplement(browseId).onSuccess { shelves ->
-                            if (isCurrentHomeLoad(identity, generation)) publishHomeShelves(shelves)
+                            if (isCurrentHomeLoad(identity, generation)) {
+                                enqueueSupplementShelves(identity, generation, shelves)
+                            }
                         }
                     } finally {
                         homeShelfRequestSettled(identity, generation)
+                    }
+                }
+                flushSupplementShelves(identity, generation)
+            } else {
+                launch {
+                    try {
+                        YtMusicRepository.home()
+                            .onSuccess { feed ->
+                                if (!isCurrentHomeLoad(identity, generation)) return@onSuccess
+                                homeContinuation = feed.continuation
+                                if (feed.chips.isNotEmpty()) _homeChips.value = feed.chips
+                                publishHomeShelves(feed.shelves)
+                            }
+                            .onFailure { failure ->
+                                if (isCurrentHomeLoad(identity, generation) && _home.value !is UiState.Success) {
+                                    _home.value = UiState.Error(failure.friendly())
+                                }
+                            }
+                    } finally {
+                        homeShelfRequestSettled(identity, generation)
+                    }
+                }
+                if (_signedIn.value) {
+                    launch {
+                        YtMusicRepository.homeRecentlyPlayed()
+                            .onSuccess { shelf ->
+                                if (isCurrentHomeLoad(identity, generation)) {
+                                    _homeRecentlyPlayedLoading.value = false
+                                    shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
+                                }
+                            }
+                            .onFailure {
+                                if (isCurrentHomeLoad(identity, generation)) _homeRecentlyPlayedLoading.value = false
+                            }
+                    }
+                }
+                YtMusicRepository.HOME_SUPPLEMENT_BROWSE_IDS.forEach { browseId ->
+                    launch {
+                        try {
+                            YtMusicRepository.homeSupplement(browseId).onSuccess { shelves ->
+                                if (isCurrentHomeLoad(identity, generation)) {
+                                    enqueueSupplementShelves(identity, generation, shelves)
+                                }
+                            }
+                        } finally {
+                            homeShelfRequestSettled(identity, generation)
+                        }
                     }
                 }
             }
@@ -2075,9 +2159,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * One of the parallel first-page requests has finished. Ignored once a newer
      * load has taken over, which has already reset the count for its own fan-out.
      */
+    private fun enqueueSupplementShelves(identity: String?, generation: Long, shelves: List<HomeShelf>) {
+        if (shelves.isEmpty()) return
+        synchronized(pendingSupplementShelves) {
+            pendingSupplementShelves.addAll(shelves)
+        }
+        if (_homePendingShelves.value <= 1) {
+            flushSupplementShelves(identity, generation)
+            return
+        }
+        if (supplementFlushJob?.isActive == true) return
+        supplementFlushJob = viewModelScope.launch {
+            delay(350L)
+            flushSupplementShelves(identity, generation)
+        }
+    }
+
+    private fun flushSupplementShelves(identity: String?, generation: Long) {
+        val batch = synchronized(pendingSupplementShelves) {
+            if (pendingSupplementShelves.isEmpty()) return
+            pendingSupplementShelves.toList().also { pendingSupplementShelves.clear() }
+        }
+        if (isCurrentHomeLoad(identity, generation)) publishHomeShelves(batch)
+    }
+
     private fun homeShelfRequestSettled(identity: String?, generation: Long) {
         if (!isCurrentHomeLoad(identity, generation)) return
-        _homePendingShelves.value = (_homePendingShelves.value - 1).coerceAtLeast(0)
+        val remaining = (_homePendingShelves.value - 1).coerceAtLeast(0)
+        _homePendingShelves.value = remaining
+        if (remaining == 0) flushSupplementShelves(identity, generation)
     }
 
     private fun isCurrentHomeLoad(identity: String?, generation: Long) =
@@ -2229,8 +2339,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun loadLibrary() {
         if (!_signedIn.value) return
         val identity = listenerKey()
-        _library.value = UiState.Loading
-        viewModelScope.launch { fetchLibrary(identity) }
+        libraryLoading = true
+        if (_library.value !is UiState.Success) {
+            _library.value = UiState.Loading
+        }
+        viewModelScope.launch {
+            try {
+                fetchLibrary(identity)
+            } finally {
+                libraryLoading = false
+            }
+        }
     }
 
     private suspend fun fetchLibrary(identity: String?) {
@@ -2280,22 +2399,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * signed-out message straight away, since there is no account to have a
      * history on.
      */
-    fun loadHistory() {
+    fun loadHistory(force: Boolean = false) {
         if (!_signedIn.value) {
             _history.value = UiState.Error(text(R.string.history_sign_in_required))
             return
         }
+        val alreadyLoaded = _history.value is UiState.Success
+        val isFresh = System.currentTimeMillis() - historyLoadedAtMs < 60_000L && !homeStale
+        if (!force && alreadyLoaded && isFresh) return
         val identity = listenerKey()
-        _history.value = UiState.Loading
+        if (!alreadyLoaded || force) {
+            _history.value = UiState.Loading
+        }
         viewModelScope.launch {
             val next = YtMusicRepository.history().fold(
                 onSuccess = { songs ->
+                    historyLoadedAtMs = System.currentTimeMillis()
                     if (songs.isEmpty()) UiState.Error(text(R.string.history_empty))
                     else UiState.Success(songs)
                 },
                 onFailure = { UiState.Error(it.friendly()) },
             )
-            if (identity == listenerKey()) _history.value = next
+            if (identity == listenerKey() && (next is UiState.Success || !alreadyLoaded || force)) {
+                _history.value = next
+            }
         }
     }
 
@@ -2890,6 +3017,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        /** Disabled by TV startup because TV has no Top Picks row and it fires many cold-boot requests. */
+        @Volatile
+        var topPicksEnabled: Boolean = true
+
+        /** Enabled by TV startup to stagger Home supplements, Library, Account and Update checks. */
+        @Volatile
+        var staggerColdBootNetwork: Boolean = false
+
         /** The most of a playlist the Santa cap reads to find where it got to and queue round to the start. */
         private const val CHRISTMAS_MAX_TRACKS = 2_000
 
@@ -4247,7 +4382,12 @@ internal fun lyricsLookupKey(
     sources: Set<LyricsSource>,
     order: List<LyricsSource>,
     prioritizeSyllableSync: Boolean,
-): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync)
+    isVideo: Boolean = false,
+): List<Any> = if (isVideo) {
+    listOf(videoId, sources, order, prioritizeSyllableSync, true)
+} else {
+    listOf(videoId, sources, order, prioritizeSyllableSync)
+}
 
 /**
  * The requests a playlist import is sent in: the first seeds the new playlist,

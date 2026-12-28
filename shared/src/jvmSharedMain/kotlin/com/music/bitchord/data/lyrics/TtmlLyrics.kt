@@ -43,7 +43,12 @@ object TtmlLyrics {
      */
     private const val BACKGROUND_ROLE = "x-bg"
 
-    fun parse(ttml: String): List<LyricLine> = runCatching {
+    /** Parsed TTML lines together with the optional `<body dur="...">` runtime. */
+    data class Parsed(val lines: List<LyricLine>, val bodyDurationMs: Long?)
+
+    fun parse(ttml: String): List<LyricLine> = parseDocument(ttml).lines
+
+    fun parseDocument(ttml: String): Parsed = runCatching {
         val factory = DocumentBuilderFactory.newInstance().apply {
             // The document declares four namespaces and we address attributes
             // by their qualified names (ttm:agent), so leave prefixes intact.
@@ -64,6 +69,9 @@ object TtmlLyrics {
             runCatching { isExpandEntityReferences = false }
         }
         val document = factory.newDocumentBuilder().parse(InputSource(StringReader(ttml)))
+        val bodyDurationMs = (document.getElementsByTagName("body").item(0) as? Element)
+            ?.let { time(it.getAttribute("dur")) }
+            ?.takeIf { it > 0L }
         val paragraphs = document.getElementsByTagName("p")
 
         // The line and the voice that sang it, kept together: which side of the
@@ -77,9 +85,10 @@ object TtmlLyrics {
         sung.sortBy { it.first.timeMs }
 
         val sides = lineAlignments(sung.map { it.second }, agentTypes(document))
-        sung.mapIndexed { index, (line, _) -> line.copy(alignment = sides[index]) }
+        val lines = sung.mapIndexed { index, (line, _) -> line.copy(alignment = sides[index]) }
             .withInstrumentalGaps()
-    }.getOrDefault(emptyList())
+        Parsed(lines, bodyDurationMs)
+    }.getOrDefault(Parsed(emptyList(), null))
 
     /** One optional parser feature, set if this parser has it. */
     private fun DocumentBuilderFactory.harden(feature: String, value: Boolean = true) {

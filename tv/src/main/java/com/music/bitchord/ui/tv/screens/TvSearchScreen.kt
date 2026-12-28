@@ -24,7 +24,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,6 +32,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseItem
 import com.music.bitchord.data.model.BrowseType
@@ -42,6 +42,7 @@ import com.music.bitchord.data.model.SearchHistoryEntity
 import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.playSongs
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
@@ -60,13 +61,34 @@ import com.music.bitchord.ui.tv.dialogs.TvSongMenu
 import com.music.bitchord.ui.tv.theme.TvDimensions
 import kotlinx.coroutines.launch
 
-private val SearchFilters = listOf(
+private val MusicOnlySearchFilters = listOf(
     SearchFilter.ALL,
     SearchFilter.SONGS,
     SearchFilter.ALBUMS,
     SearchFilter.ARTISTS,
     SearchFilter.PLAYLISTS,
 )
+
+private val AllSearchFilters = listOf(
+    SearchFilter.ALL,
+    SearchFilter.SONGS,
+    SearchFilter.VIDEOS,
+    SearchFilter.ALBUMS,
+    SearchFilter.ARTISTS,
+    SearchFilter.PLAYLISTS,
+)
+
+internal fun tvSearchFilters(preferMusicOnly: Boolean): List<SearchFilter> =
+    if (preferMusicOnly) MusicOnlySearchFilters else AllSearchFilters
+
+internal fun filterTvSearchResults(results: List<SearchResult>, preferMusicOnly: Boolean): List<SearchResult> =
+    if (!preferMusicOnly) results else results.filterNot { result ->
+        when (result) {
+            is SearchResult.TopTrack -> result.song.isVideo
+            is SearchResult.Track -> result.song.isVideo
+            is SearchResult.Browse -> false
+        }
+    }
 
 @Composable
 fun TvSearchScreen(
@@ -79,18 +101,25 @@ fun TvSearchScreen(
     val query by viewModel.query.collectAsStateWithLifecycle()
     val resultsState by viewModel.results.collectAsStateWithLifecycle()
     val filter by viewModel.filter.collectAsStateWithLifecycle()
+    val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
+    val searchFilters = remember(preferMusicOnly) { tvSearchFilters(preferMusicOnly) }
     val history by viewModel.searchHistory.collectAsStateWithLifecycle()
+
+    LaunchedEffect(preferMusicOnly, filter) {
+        if (preferMusicOnly && filter == SearchFilter.VIDEOS) {
+            viewModel.onFilterChange(SearchFilter.ALL)
+        }
+    }
     val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val loadingMore by viewModel.searchLoadingMore.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
-    val scope = rememberCoroutineScope()
     var menuSong by remember { mutableStateOf<Song?>(null) }
 
     val listState = rememberLazyListState()
     TvChromeScrollEffect(listState)
 
     val playSong: (Song) -> Unit = { song ->
-        scope.launch { mediaController?.playSongs(listOf(song), 0) }
+        viewModel.viewModelScope.launch { mediaController?.playSongs(listOf(song), 0) }
         onNavigateToNowPlaying()
     }
     // Whatever is played or opened from here is remembered, as the phone does,
@@ -126,8 +155,10 @@ fun TvSearchScreen(
     }
 
     val results = (resultsState as? UiState.Success)?.data
-    val deduped = remember(results) { results?.deduplicated().orEmpty() }
-    val filterLabels = remember { SearchFilters.map { it.label } }
+    val deduped = remember(results, preferMusicOnly) {
+        filterTvSearchResults(results.orEmpty(), preferMusicOnly).deduplicated()
+    }
+    val filterLabels = remember(searchFilters) { searchFilters.map { it.label } }
     val historyRows = remember(history) { history.chunked(GridColumns) }
     val dedupedSongs = remember(deduped) { deduped.mapNotNull { it.song() } }
     val dedupedBrowse = remember(deduped) { deduped.filterIsInstance<SearchResult.Browse>().map { it.item } }
@@ -182,8 +213,8 @@ fun TvSearchScreen(
                     Spacer(modifier = Modifier.height(14.dp))
                     TvSegmented(
                         options = filterLabels,
-                        selectedIndex = SearchFilters.indexOf(filter).coerceAtLeast(0),
-                        onSelect = { viewModel.onFilterChange(SearchFilters[it]) },
+                        selectedIndex = searchFilters.indexOf(filter).coerceAtLeast(0),
+                        onSelect = { viewModel.onFilterChange(searchFilters[it]) },
                     )
                 }
                 Spacer(modifier = Modifier.height(11.dp))

@@ -2,10 +2,10 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-COPY package.json ./
+COPY package.json package-lock.json ./
 COPY server/package.json ./server/
 COPY client/package.json ./client/
-RUN npm install
+RUN --mount=type=cache,target=/root/.npm npm ci
 
 COPY server ./server
 COPY client ./client
@@ -19,10 +19,12 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     DATA_DIR=/app/data
 
-COPY package.json ./
+COPY package.json package-lock.json ./
 COPY server/package.json ./server/
 COPY client/package.json ./client/
-RUN npm install --omit=dev --workspace=server
+# The npm cache mount keeps /root/.npm out of the final image layer
+# (previously ~280MB of cache was baked into the runtime image).
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --workspace=server
 
 COPY --from=builder /app/server/dist ./server/dist
 COPY --from=builder /app/client/dist ./client/dist

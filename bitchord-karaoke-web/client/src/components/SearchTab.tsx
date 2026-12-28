@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   ArrowUpLeft,
@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { fetchBrowse, fetchSearch, fetchSearchSuggestions } from '../api';
+import { sizedThumb } from '../thumb';
 import type { TrackLimitState } from '../playLimits';
 import type {
   BrowseResponse,
@@ -66,6 +67,7 @@ function saveSearchHistory(next: string[]): void {
 
 interface SearchTabProps {
   moods: MoodGenreItem[];
+  preferMusicOnly: boolean;
   getTrackLimits: (track: TrackDto) => TrackLimitState;
   busyMap: Record<string, 'add' | 'next' | null>;
   doneMap: Record<string, 'add' | 'next' | null>;
@@ -83,6 +85,7 @@ interface SearchTabProps {
  */
 export function SearchTab({
   moods,
+  preferMusicOnly,
   getTrackLimits,
   busyMap,
   doneMap,
@@ -102,6 +105,14 @@ export function SearchTab({
   const [loadingMore, setLoadingMore] = useState(false);
   const [browseStack, setBrowseStack] = useState<BrowseResponse[]>([]);
   const [browseLoading, setBrowseLoading] = useState(false);
+  const prevMusicOnlyRef = useRef(preferMusicOnly);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const browseAbortRef = useRef<AbortController | null>(null);
+
+  const visibleFilters = useMemo(
+    () => (preferMusicOnly ? FILTERS.filter((f) => f.id !== 'videos') : FILTERS),
+    [preferMusicOnly],
+  );
 
   // Live debounced typeahead suggestions
   useEffect(() => {
@@ -110,10 +121,14 @@ export function SearchTab({
       setSuggest({ queries: [], items: [] });
       return;
     }
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      fetchSearchSuggestions(q).then(setSuggest).catch(() => {});
+      fetchSearchSuggestions(q, controller.signal).then(setSuggest).catch(() => {});
     }, 240);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [query, submittedQuery]);
 
   const pushHistory = (term: string) => {
@@ -135,26 +150,55 @@ export function SearchTab({
     setFilter(nextFilter);
     setSuggest({ queries: [], items: [] });
     pushHistory(trimmed);
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     setLoading(true);
     try {
-      const page = await fetchSearch(trimmed, nextFilter);
+      const page = await fetchSearch(trimmed, nextFilter, undefined, controller.signal);
+      if (searchAbortRef.current !== controller) return;
       setResults(page.items);
       setSections(page.sections ?? []);
       setContinuation(page.continuation);
+    } catch {
+      // Aborted (superseded) or failed search; keep prior results visible.
     } finally {
-      setLoading(false);
+      if (searchAbortRef.current === controller) setLoading(false);
     }
   };
 
+  // Refresh active search results and hide the Videos filter immediately when TV toggles music-only.
+  useEffect(() => {
+    const changed = prevMusicOnlyRef.current !== preferMusicOnly;
+    prevMusicOnlyRef.current = preferMusicOnly;
+    if (preferMusicOnly && filter === 'videos') {
+      if (submittedQuery) {
+        runSearch(submittedQuery, 'all');
+      } else {
+        setFilter('all');
+      }
+      return;
+    }
+    if (changed && submittedQuery) {
+      runSearch(submittedQuery, filter);
+    }
+  }, [preferMusicOnly]);
+
   const loadMore = async () => {
     if (!continuation || loadingMore) return;
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
     setLoadingMore(true);
     try {
-      const page = await fetchSearch(submittedQuery, filter, continuation);
+      const page = await fetchSearch(submittedQuery, filter, continuation, controller.signal);
+      if (searchAbortRef.current !== controller) return;
       setResults((prev) => [...prev, ...page.items]);
       setContinuation(page.continuation);
+    } catch {
+      // Aborted or failed pagination; keep current results.
     } finally {
-      setLoadingMore(false);
+      if (searchAbortRef.current === controller) setLoadingMore(false);
     }
   };
 
@@ -171,10 +215,14 @@ export function SearchTab({
       subtitle: '',
       tracks: [],
     };
+    browseAbortRef.current?.abort();
+    const controller = new AbortController();
+    browseAbortRef.current = controller;
     setBrowseStack((prev) => [...prev, placeholder]);
     setBrowseLoading(true);
     try {
-      const page = await fetchBrowse(browseId, params);
+      const page = await fetchBrowse(browseId, params, controller.signal);
+      if (browseAbortRef.current !== controller) return;
       setBrowseStack((prev) => {
         if (prev.length === 0) return prev;
         const copy = [...prev];
@@ -182,9 +230,11 @@ export function SearchTab({
         return copy;
       });
     } catch {
-      setBrowseStack((prev) => prev.slice(0, -1));
+      if (browseAbortRef.current === controller) {
+        setBrowseStack((prev) => prev.slice(0, -1));
+      }
     } finally {
-      setBrowseLoading(false);
+      if (browseAbortRef.current === controller) setBrowseLoading(false);
     }
   };
 
@@ -236,7 +286,7 @@ export function SearchTab({
           }`}
         >
           {item.thumbnailUrl ? (
-            <img src={item.thumbnailUrl} alt="" referrerPolicy="no-referrer" className="h-full w-full object-cover" />
+            <img src={sizedThumb(item.thumbnailUrl, 176)} alt="" referrerPolicy="no-referrer" className="h-full w-full object-cover" loading="lazy" decoding="async" />
           ) : (
             <div className="flex h-full w-full items-center justify-center text-white/35">
               {isArtist ? (
@@ -282,7 +332,7 @@ export function SearchTab({
             }`}
           >
             {item.thumbnailUrl ? (
-              <img src={item.thumbnailUrl} alt="" referrerPolicy="no-referrer" className="h-full w-full object-cover" />
+              <img src={sizedThumb(item.thumbnailUrl, 176)} alt="" referrerPolicy="no-referrer" className="h-full w-full object-cover" loading="lazy" decoding="async" />
             ) : (
               <div className="flex h-full w-full items-center justify-center text-white/35">
                 {isArtist ? <User className="h-7 w-7" /> : <Disc3 className="h-7 w-7" />}
@@ -362,7 +412,12 @@ export function SearchTab({
         getTrackLimits={getTrackLimits}
         busyMap={busyMap}
         doneMap={doneMap}
-        onBack={() => setBrowseStack((prev) => prev.slice(0, -1))}
+        onBack={() => {
+          browseAbortRef.current?.abort();
+          browseAbortRef.current = null;
+          setBrowseLoading(false);
+          setBrowseStack((prev) => prev.slice(0, -1));
+        }}
         onOpenBrowse={openBrowse}
         onPreview={onPreview}
         onAdd={onAdd}
@@ -448,10 +503,10 @@ export function SearchTab({
         </div>
       )}
 
-      {/* Filter Chips (All · Songs · Artists · Albums · Playlists · Videos) */}
+      {/* Filter Chips (All · Songs · Artists · Albums · Playlists [· Videos]) */}
       {submittedQuery && (
         <div className="flex gap-2 overflow-x-auto px-2 no-scrollbar">
-          {FILTERS.map((f) => {
+          {visibleFilters.map((f) => {
             const active = filter === f.id;
             return (
               <motion.button

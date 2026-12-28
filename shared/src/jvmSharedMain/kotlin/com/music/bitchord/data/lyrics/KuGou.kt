@@ -3,10 +3,8 @@ package com.music.bitchord.data.lyrics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerialName
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.util.Base64
-import kotlin.math.abs
 import kotlin.math.min
 
 /**
@@ -21,33 +19,37 @@ import kotlin.math.min
  */
 object KuGou {
 
-    private const val DURATION_TOLERANCE_SECONDS = 8
+    private const val DURATION_TOLERANCE_SECONDS = 5.0
+
+    suspend fun lyrics(query: LyricsQuery): List<LyricLine>? = withContext(Dispatchers.IO) {
+        val seconds = (query.durationMs / 1000).toInt()
+        for ((variantTitle, variantArtist) in query.queryVariants()) {
+            val kw = keyword(variantTitle, variantArtist, query.album)
+            val candidate = searchSongs(kw, query)?.firstNotNullOfOrNull { hash ->
+                searchLyrics(hash = hash)?.firstOrNull()
+            } ?: searchLyrics(keyword = kw, seconds = seconds)?.let { filterCandidates(it, query) }
+                ?: continue
+
+            val lrc = download(candidate.id, candidate.accesskey) ?: continue
+            val lines = LrcLib.parseLrc(lrc).takeIf { it.isNotEmpty() } ?: continue
+            if (LyricsMatch.matchesLyricSpan(lines, query.durationMs)) return@withContext lines
+        }
+        null
+    }
 
     suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
-    ): List<LyricLine>? = withContext(Dispatchers.IO) {
-        val keyword = keyword(title, artist, album)
-        val seconds = (durationMs / 1000).toInt()
-
-        val candidate = searchSongs(keyword, seconds)?.firstNotNullOfOrNull { hash ->
-            searchLyrics(hash = hash)?.firstOrNull()
-        } ?: searchLyrics(keyword = keyword, seconds = seconds)?.firstOrNull()
-            ?: return@withContext null
-
-        val lrc = download(candidate.id, candidate.accesskey) ?: return@withContext null
-        LrcLib.parseLrc(lrc).takeIf { it.isNotEmpty() }
-    }
+    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, album, durationMs))
 
     /**
-     * Song hashes worth trying, restricted to cuts within
-     * [DURATION_TOLERANCE_SECONDS] of the track being played — otherwise the
-     * first result for a common title is as likely to be a cover or a remix
-     * as the right recording — and ordered closest match first.
+     * Song hashes worth trying, validated against [LyricsMatch] (core title,
+     * edition markers, bidirectional featured artists, and duration within
+     * [DURATION_TOLERANCE_SECONDS]).
      */
-    private fun searchSongs(keyword: Keyword, seconds: Int): List<String>? {
+    private fun searchSongs(keyword: Keyword, query: LyricsQuery): List<String>? {
         val url = "https://mobileservice.kugou.com/api/v3/search/song".toHttpUrl().newBuilder()
             .addQueryParameter("version", "9108")
             .addQueryParameter("plat", "0")
@@ -57,11 +59,49 @@ object KuGou {
             .build()
         val body = lyricsGet(url.toString()) ?: return null
         val response = runCatching { lyricsJson.decodeFromString<SearchSongResponse>(body) }.getOrNull()
-        return response?.data?.info.orEmpty()
-            .filter { seconds <= 0 || abs(it.duration - seconds) <= DURATION_TOLERANCE_SECONDS }
-            .sortedBy { abs(it.duration - seconds) }
-            .map { it.hash }
+        val items = response?.data?.info.orEmpty()
+        return filterSongs(items, query).map { it.hash }
     }
+
+    fun filterSongs(items: List<SearchSongResponse.Info>, query: LyricsQuery): List<SearchSongResponse.Info> {
+        val seconds = query.durationMs / 1000.0
+        return items
+            .filter { info ->
+                LyricsMatch.matches(
+                    cand = LyricsMatch.Candidate(
+                        title = info.songname.ifBlank { null },
+                        artist = info.singername.ifBlank { null },
+                        durationSec = info.duration.takeIf { it > 0 }?.toDouble(),
+                    ),
+                    query = query,
+                    durationToleranceSec = DURATION_TOLERANCE_SECONDS,
+                )
+            }
+            .sortedBy { info ->
+                if (query.durationMs > 0L && info.duration > 0) kotlin.math.abs(info.duration - seconds) else Double.MAX_VALUE
+            }
+    }
+
+    fun filterCandidates(candidates: List<Candidate>, query: LyricsQuery): Candidate? =
+        LyricsMatch.pickBest(
+            items = candidates,
+            wantedTitle = query.rawTitle,
+            wantedArtist = query.searchArtist,
+            durationMs = query.durationMs,
+            album = query.album,
+            durationToleranceSec = DURATION_TOLERANCE_SECONDS,
+        ) { c ->
+            val durSec = when {
+                c.duration <= 0 -> null
+                c.duration > 1_000 -> c.duration / 1000.0
+                else -> c.duration.toDouble()
+            }
+            LyricsMatch.Candidate(
+                title = c.song.ifBlank { null },
+                artist = c.singer.ifBlank { null },
+                durationSec = durSec,
+            )
+        }
 
     private fun searchLyrics(hash: String? = null, keyword: Keyword? = null, seconds: Int = -1): List<Candidate>? {
         val builder = "https://lyrics.kugou.com/search".toHttpUrl().newBuilder()
@@ -101,18 +141,15 @@ object KuGou {
 
     private fun keyword(title: String, artist: String, album: String?) = Keyword(
         buildString {
-            append(title.stripParenthetical())
+            append(title)
             append(" - ")
-            append(artist.stripParenthetical())
+            append(artist)
             if (!album.isNullOrBlank()) {
                 append(' ')
                 append(album)
             }
         },
     )
-
-    private fun String.stripParenthetical(): String =
-        replace(Regex("""[(（].*?[)）]"""), "").trim().ifBlank { this }
 
     /**
      * KuGou's lyric files open and close with uncredited lines — songwriter,
@@ -162,19 +199,30 @@ object KuGou {
     private class Keyword(val query: String)
 
     @Serializable
-    private data class SearchSongResponse(val data: Data? = null) {
+    data class SearchSongResponse(val data: Data? = null) {
         @Serializable
         data class Data(val info: List<Info> = emptyList())
 
         @Serializable
-        data class Info(val hash: String, val duration: Int = -1)
+        data class Info(
+            val hash: String,
+            val duration: Int = -1,
+            val songname: String = "",
+            val singername: String = "",
+        )
     }
 
     @Serializable
     private data class SearchLyricsResponse(val candidates: List<Candidate> = emptyList())
 
     @Serializable
-    private data class Candidate(val id: String, val accesskey: String)
+    data class Candidate(
+        val id: String,
+        val accesskey: String,
+        val song: String = "",
+        val singer: String = "",
+        val duration: Int = -1,
+    )
 
     @Serializable
     private data class DownloadResponse(val content: String = "")

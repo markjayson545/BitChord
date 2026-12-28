@@ -45,25 +45,35 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import com.music.bitchord.data.YtMusicRepository
 import com.music.bitchord.data.LikeState
+import com.music.bitchord.data.lyrics.LyricLine
+import com.music.bitchord.data.lyrics.YouTubeVideoCaptions
 import com.music.bitchord.data.model.LikeStatus
+import com.music.bitchord.data.model.durationMillis
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
+import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.playback.PlayerState
+import com.music.bitchord.playback.VersionChoiceStore
 import com.music.bitchord.playback.karaoke.RemoteKaraokeClient
 import com.music.bitchord.playback.toggleAutoplay
 import com.music.bitchord.playback.toggleShuffle
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.player.KaraokeStem
 import com.music.bitchord.ui.player.KaraokeStatus
+import com.music.bitchord.ui.player.MusicVideoEngine
 import com.music.bitchord.ui.tv.LocalTvPerformance
+import com.music.bitchord.ui.tv.LocalTvScreenVisible
 import com.music.bitchord.ui.tv.dialogs.TvSongActionMenuDialog
 import com.music.bitchord.ui.tv.theme.TvGlass
 import com.music.bitchord.ui.tv.theme.TvType
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** How long the transport stays up after the last key press. */
 private const val ControlsTimeoutMs = 5_000L
@@ -96,6 +106,9 @@ fun TvNowPlayingScreen(
     onBack: () -> Unit,
     onShowGuestQr: () -> Unit = {},
     modifier: Modifier = Modifier,
+    // Hoisted by TvApp so the remembered counterpart pair (and its durable
+    // store backing) survives this screen leaving composition.
+    versionSwitcher: TvVersionSwitcher = remember { TvVersionSwitcher() },
 ) {
     val song = playerState.song
     if (song == null) {
@@ -130,24 +143,54 @@ fun TvNowPlayingScreen(
     val karaokeMix by AppSettings.karaokeMix.collectAsStateWithLifecycle()
     val karaokeStatus by AppSettings.karaokeStatus.collectAsStateWithLifecycle()
     val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
-    val remoteProgress by RemoteKaraokeClient.progress.collectAsStateWithLifecycle()
-    val remoteError by RemoteKaraokeClient.lastError.collectAsStateWithLifecycle()
     val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
     val karaokeAvailable = karaokeFeature && hasRemoteKaraoke
     val guestWebEnabled by TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
+    val unavailableVideoIds by MusicVideoEngine.unavailableVideoIds.collectAsStateWithLifecycle()
+    val videoQuality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
+    // (versionSwitcher is a parameter — see the hoist note above.)
 
-    LaunchedEffect(song.videoId, durationMs) {
-        viewModel.loadLyrics(
-            videoId = song.videoId,
-            title = song.title,
-            artist = song.artist,
-            durationMs = durationMs.coerceAtLeast(0L),
-            album = song.albumName,
-        )
+    LaunchedEffect(song.videoId) {
+        versionSwitcher.onTrackChanged(song.videoId)
+    }
+    // Opportunistic metadata-only counterpart lookup shortly after track start,
+    // so Switch-to-Video skips the resolveVideo() round-trip when pressed.
+    LaunchedEffect(song.videoId, song.isVideo) {
+        if (!song.isVideo && VersionChoiceStore.counterpartOf(song.videoId) == null) {
+            delay(1_200L)
+            runCatching { YtMusicRepository.resolveVideo(song) }
+        }
+    }
+
+    val showVideo = song.isVideo &&
+        MusicOnlyPlayback.showsPicture(song.videoId) &&
+        song.videoId !in unavailableVideoIds
+    var videoRendered by remember(song.videoId, showVideo) { mutableStateOf(false) }
+
+    var videoCaptions by remember(song.videoId) { mutableStateOf<List<LyricLine>?>(null) }
+    // After the first frame, not beside it: the captions fetch must not
+    // compete with the picture resolve/buffer fighting for the same network.
+    LaunchedEffect(song.videoId, showVideo, videoRendered) {
+        if (showVideo && videoRendered) {
+            videoCaptions = YouTubeVideoCaptions.captions(song.videoId)
+        }
+    }
+    LaunchedEffect(song.videoId, song.isVideo, durationMs, showVideo) {
+        if (!showVideo) {
+            viewModel.loadLyrics(
+                videoId = song.videoId,
+                title = song.title,
+                artist = song.artist,
+                durationMs = durationMs.takeIf { it > 0L } ?: song.durationMillis(),
+                album = song.albumName,
+                isVideo = song.isVideo,
+            )
+        }
     }
 
     var lyricsHidden by rememberSaveable { mutableStateOf(false) }
-    val hasLyrics = !lyrics.isNullOrEmpty()
+    val activeLyrics = if (showVideo) videoCaptions else lyrics
+    val hasLyrics = !activeLyrics.isNullOrEmpty()
     val showLyrics = hasLyrics && !lyricsHidden
     LaunchedEffect(karaokeEnabled, hasLyrics) {
         if (karaokeEnabled && hasLyrics) lyricsHidden = false
@@ -156,7 +199,8 @@ fun TvNowPlayingScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var upNextOpen by remember { mutableStateOf(false) }
     var sheet by remember { mutableStateOf<PlayerSheet?>(null) }
-    var lastInput by remember { mutableLongStateOf(0L) }
+    // Conflated channel avoids recomposing the entire Now Playing root on every keypress.
+    val inputTicks = remember { Channel<Unit>(Channel.CONFLATED) }
     var flash by remember { mutableStateOf<TvFlash?>(null) }
     var flashTick by remember { mutableIntStateOf(0) }
     // A scrub in progress: where the playhead will go once the presses stop.
@@ -168,6 +212,15 @@ fun TvNowPlayingScreen(
     val upNextFocus = remember { FocusRequester() }
     val karaokeButtonFocus = remember { FocusRequester() }
     val vocalSliderFocus = remember { FocusRequester() }
+
+    val onToggleVersion: () -> Unit = {
+        mediaController?.let { controller ->
+            scope.launch { versionSwitcher.toggleVersion(song, controller, context) }
+        }
+        inputTicks.trySend(Unit)
+    }
+    val isVideoMode = !versionSwitcher.isAudioVersion(song)
+    val showVideoQuality = showVideo && videoQuality.heights.size >= 2
 
     val togglePlay: () -> Unit = {
         mediaController?.let { if (it.isPlaying) it.pause() else it.play() }
@@ -210,26 +263,32 @@ fun TvNowPlayingScreen(
                 lyricsHidden = false
             }
             AppSettings.karaokeEnabled.value = enable
-            lastInput = System.nanoTime()
+            inputTicks.trySend(Unit)
         }
     }
     val adjustVocals: (Float) -> Unit = { delta ->
         val next = ((karaokeMix.vocals + delta) * 10f).roundToInt().coerceIn(0, 10) / 10f
         AppSettings.setKaraokeLevel(KaraokeStem.Vocals, next)
-        lastInput = System.nanoTime()
+        inputTicks.trySend(Unit)
     }
     val toggleMuteVocals: () -> Unit = {
         val next = if (karaokeMix.vocals > 0.05f) 0f else 0.2f
         AppSettings.setKaraokeLevel(KaraokeStem.Vocals, next)
-        lastInput = System.nanoTime()
+        inputTicks.trySend(Unit)
     }
 
     // The transport steps away after a few idle seconds — never while Up Next
     // or a sheet is open, a scrub is pending, or the music is paused.
-    LaunchedEffect(controlsVisible, lastInput, upNextOpen, sheet, isPlaying, scrubTarget) {
-        if (controlsVisible && !upNextOpen && sheet == null && isPlaying && scrubTarget == null) {
-            delay(ControlsTimeoutMs)
-            hideControls()
+    LaunchedEffect(controlsVisible, upNextOpen, sheet, isPlaying, scrubTarget) {
+        if (!controlsVisible || upNextOpen || sheet != null || !isPlaying || scrubTarget != null) {
+            return@LaunchedEffect
+        }
+        while (true) {
+            val tick = withTimeoutOrNull(ControlsTimeoutMs) { inputTicks.receive() }
+            if (tick == null) {
+                hideControls()
+                return@LaunchedEffect
+            }
         }
     }
     // Focus follows what's on screen: the scrubber when the transport rises,
@@ -260,7 +319,7 @@ fun TvNowPlayingScreen(
             .fillMaxSize()
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                lastInput = System.nanoTime()
+                inputTicks.trySend(Unit)
                 when (event.nativeKeyEvent.keyCode) {
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
                         togglePlay()
@@ -277,7 +336,16 @@ fun TvNowPlayingScreen(
                 }
             },
     ) {
-        TvPlayerBackground(artworkUrl = song.thumbnailUrl, style = playerStyle)
+        if (!showVideo) {
+            TvPlayerBackground(
+                artworkUrl = song.thumbnailUrl,
+                style = playerStyle,
+                isPlaying = isPlaying,
+                paused = upNextOpen || sheet != null || !LocalTvScreenVisible.current,
+            )
+        } else {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+        }
 
         // The stage: takes the remote while the transport is down. Select or a
         // vertical press brings the transport up; left and right change track.
@@ -298,28 +366,59 @@ fun TvNowPlayingScreen(
                 .focusable(),
         )
 
-        val dim by if (perf.reduceAnimation) {
+        val dim by if (perf.minimalPlayerMotion) {
             rememberUpdatedState(if (upNextOpen) 0.12f else 1f)
         } else {
             animateFloatAsState(if (upNextOpen) 0.12f else 1f, tween(280), label = "stageDim")
         }
-        TvNowPlayingStage(
-            song = song,
-            isPlaying = isPlaying,
-            position = position,
-            lyrics = lyrics.orEmpty(),
-            showLyrics = showLyrics,
-            lyricsLoading = !lyricsChecked && lyrics == null && !lyricsHidden,
-            controlsVisible = controlsVisible,
-            canvasPaused = upNextOpen || sheet != null,
-            onSeek = { mediaController?.seekTo(it) },
-            modifier = Modifier.graphicsLayer { alpha = dim },
-        )
+        if (showVideo) {
+            // No graphicsLayer on the video: an animated alpha over the
+            // fullscreen TextureView forces offscreen compositing of every
+            // decoded frame. The Up Next dim is a plain scrim layer instead.
+            TvFullscreenVideoStage(
+                videoId = song.videoId,
+                artworkUrl = song.thumbnailUrl,
+                rendered = videoRendered,
+                onRenderedChanged = { videoRendered = it },
+            )
+            if (dim < 1f) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 1f - dim)),
+                )
+            }
+            if (showLyrics && !upNextOpen) {
+                TvVideoSubtitleLyrics(
+                    trackKey = song.videoId,
+                    lyrics = videoCaptions.orEmpty(),
+                    position = position,
+                    durationMs = durationMs,
+                    isPlaying = isPlaying,
+                    controlsVisible = controlsVisible,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
+        } else {
+            TvNowPlayingStage(
+                song = song,
+                isPlaying = isPlaying,
+                position = position,
+                lyrics = lyrics.orEmpty(),
+                showLyrics = showLyrics,
+                lyricsLoading = !lyricsChecked && lyrics == null && !lyricsHidden,
+                controlsVisible = controlsVisible,
+                canvasPaused = upNextOpen || sheet != null,
+                suppressCanvas = showVideo || versionSwitcher.pendingVideoId != null,
+                onSeek = { mediaController?.seekTo(it) },
+                modifier = Modifier.graphicsLayer { alpha = dim },
+            )
+        }
 
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = if (perf.reduceAnimation) EnterTransition.None else fadeIn(tween(240)) + slideInVertically(tween(320)) { it / 6 },
-            exit = if (perf.reduceAnimation) ExitTransition.None else fadeOut(tween(320)) + slideOutVertically(tween(320)) { it / 6 },
+            enter = if (perf.minimalPlayerMotion) EnterTransition.None else fadeIn(tween(240)) + slideInVertically(tween(320)) { it / 6 },
+            exit = if (perf.minimalPlayerMotion) ExitTransition.None else fadeOut(tween(320)) + slideOutVertically(tween(320)) { it / 6 },
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             TvTransport(
@@ -332,12 +431,25 @@ fun TvNowPlayingScreen(
                 isLiked = isLiked,
                 lyricsAvailable = hasLyrics,
                 lyricsOn = showLyrics,
+                isVideoMode = isVideoMode,
+                switchingVersion = versionSwitcher.isSwitching,
+                onToggleVersion = onToggleVersion,
+                onVersionFocus = {
+                    mediaController?.let { controller ->
+                        scope.launch {
+                            versionSwitcher.preloadCounterpart(
+                                song = song,
+                                controller = controller,
+                                urlOnly = perf.isLowTier || perf.isLowRam,
+                                context = context,
+                            )
+                        }
+                    }
+                },
                 karaokeAvailable = karaokeAvailable,
                 karaokeOn = karaokeEnabled,
                 vocalLevel = karaokeMix.vocals,
                 karaokeStatus = karaokeStatus,
-                remoteProgress = remoteProgress,
-                remoteError = remoteError,
                 upNextOpen = upNextOpen,
                 scrubberFocus = scrubberFocus,
                 karaokeButtonFocus = karaokeButtonFocus,
@@ -406,27 +518,12 @@ fun TvNowPlayingScreen(
         }
 
         if (karaokeEnabled) {
-            val statusText = tvKaraokeStatusText(
+            TvKaraokeStatusPill(
                 status = karaokeStatus,
-                remoteProgress = remoteProgress,
-                remoteError = remoteError,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 24.dp, end = 45.dp),
             )
-            if (statusText != null) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 24.dp, end = 45.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.Black.copy(alpha = 0.58f))
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = "Karaoke · $statusText",
-                        style = TvType.Caption,
-                        color = TvGlass.TextPrimary,
-                    )
-                }
-            }
         }
 
         TvFlashGlyph(
@@ -443,6 +540,10 @@ fun TvNowPlayingScreen(
             viewModel = viewModel,
             mediaController = mediaController,
             onToggleLike = { viewModel.toggleLike(song.videoId) },
+            onToggleVersion = onToggleVersion,
+            isVideoVersion = isVideoMode,
+            versionMissing = versionSwitcher.isMissingCounterpart(song),
+            showVideoQuality = showVideoQuality,
             onDismiss = { sheet = null },
         )
         PlayerSheet.Devices -> com.music.bitchord.ui.tv.dialogs.TvConnectDevicesDialog(
@@ -453,5 +554,32 @@ fun TvNowPlayingScreen(
             onDismiss = { sheet = null },
         )
         null -> Unit
+    }
+}
+
+/** Isolated so [RemoteKaraokeClient.progress] ticks recompose only this pill. */
+@Composable
+private fun TvKaraokeStatusPill(
+    status: KaraokeStatus,
+    modifier: Modifier = Modifier,
+) {
+    val remoteProgress by RemoteKaraokeClient.progress.collectAsStateWithLifecycle()
+    val remoteError by RemoteKaraokeClient.lastError.collectAsStateWithLifecycle()
+    val statusText = tvKaraokeStatusText(
+        status = status,
+        remoteProgress = remoteProgress,
+        remoteError = remoteError,
+    ) ?: return
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color.Black.copy(alpha = 0.58f))
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = "Karaoke · $statusText",
+            style = TvType.Caption,
+            color = TvGlass.TextPrimary,
+        )
     }
 }

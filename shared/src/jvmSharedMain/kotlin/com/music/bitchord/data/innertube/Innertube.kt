@@ -113,6 +113,13 @@ object Innertube {
     private const val ANDROID_MUSIC_CLIENT_ID = "21"
     private const val ANDROID_MUSIC_VERSION = "7.21.50"
 
+    /** Android YouTube client used for anonymous player captionTrack lookup. */
+    private const val ANDROID_YOUTUBE_CLIENT_ID = "3"
+    private const val ANDROID_YOUTUBE_VERSION = "21.26.364"
+    private const val ANDROID_YOUTUBE_USER_AGENT =
+        "com.google.android.youtube/21.26.364 " +
+            "(Linux; U; Android 15; en_US; Pixel 9 Pro; Build/AP4A.250205.002; Cronet/132.0.6834.79) gzip"
+
     private const val TAG = "BitChord"
 
     /** Session cookie captured by the login WebView; null = browse as guest. */
@@ -722,6 +729,81 @@ object Innertube {
         val bytes = byteArrayOf(10, videoId.toByteArray().size.toByte()) + videoId.toByteArray()
         put("params", Base64.getEncoder().encodeToString(bytes))
     }
+
+    /**
+     * Anonymous YouTube `player` lookup to retrieve `captions.playerCaptionsTracklistRenderer`
+     * for [videoId]. Tries the ANDROID client first (most reliable for captionTracks), then
+     * falls back to the WEB client when captions are missing or the request fails.
+     */
+    suspend fun videoPlayerCaptions(videoId: String): JsonObject {
+        val android = runCatching {
+            withRetry(attempts = 2) {
+                client.post("$YOUTUBE_ORIGIN/youtubei/v1/player") {
+                    contentType(ContentType.Application.Json)
+                    parameter("prettyPrint", "false")
+                    header("User-Agent", ANDROID_YOUTUBE_USER_AGENT)
+                    header("X-YouTube-Client-Name", ANDROID_YOUTUBE_CLIENT_ID)
+                    header("X-YouTube-Client-Version", ANDROID_YOUTUBE_VERSION)
+                    header("Accept-Language", acceptLanguageHeader)
+                    setBody(
+                        buildJsonObject {
+                            putJsonObject("context") {
+                                putJsonObject("client") {
+                                    put("clientName", "ANDROID")
+                                    put("clientVersion", ANDROID_YOUTUBE_VERSION)
+                                    put("androidSdkVersion", 35)
+                                    put("hl", currentLanguage)
+                                    put("gl", currentRegion)
+                                }
+                            }
+                            put("videoId", videoId)
+                            put("contentCheckOk", true)
+                            put("racyCheckOk", true)
+                        },
+                    )
+                }.body<JsonObject>()
+            }
+        }.getOrNull()
+        if (android != null && "captions" in android) return android
+
+        val web = runCatching {
+            withRetry(attempts = 2) {
+                client.post("$YOUTUBE_ORIGIN/youtubei/v1/player") {
+                    contentType(ContentType.Application.Json)
+                    parameter("prettyPrint", "false")
+                    header("User-Agent", WEB_USER_AGENT)
+                    header("Origin", YOUTUBE_ORIGIN)
+                    header("Referer", "$YOUTUBE_ORIGIN/")
+                    header("X-YouTube-Client-Name", WEB_CLIENT_ID)
+                    header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
+                    header("Accept-Language", acceptLanguageHeader)
+                    setBody(
+                        buildJsonObject {
+                            putJsonObject("context") {
+                                putJsonObject("client") {
+                                    put("clientName", "WEB")
+                                    put("clientVersion", WEB_CLIENT_VERSION)
+                                    put("hl", currentLanguage)
+                                    put("gl", currentRegion)
+                                }
+                            }
+                            put("videoId", videoId)
+                        },
+                    )
+                }.body<JsonObject>()
+            }
+        }.getOrNull()
+        return web ?: android ?: error("Unable to fetch player captions for $videoId")
+    }
+
+    /** Downloads a timedtext caption track URL (typically `fmt=json3` or XML). */
+    suspend fun fetchCaptionTrack(url: String): String =
+        client.get(url) {
+            header("User-Agent", WEB_USER_AGENT)
+            header("Accept-Language", acceptLanguageHeader)
+            header("Origin", YOUTUBE_ORIGIN)
+            header("Referer", "$YOUTUBE_ORIGIN/")
+        }.bodyAsText()
 
     suspend fun search(query: String, params: String? = null, anonymous: Boolean = true): JsonObject =
         if (anonymous) {

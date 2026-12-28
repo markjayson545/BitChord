@@ -1,9 +1,12 @@
 package com.music.bitchord
 
 import com.music.bitchord.data.lyrics.Genius
+import com.music.bitchord.data.lyrics.lyricsJson
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -106,6 +109,31 @@ class GeniusTest {
         assertTrue(lines[3].isGap)
         assertEquals("[Chorus]", lines[4].text)
         assertEquals("Line 3", lines[5].text)
+    }
+
+    @Test
+    fun `bestMatch rejects artist-only, title-only, and solo-for-feat hits`() {
+        val wrongSongSameArtist = lyricsJson.parseToJsonElement(
+            """{"title":"Blank Space (Taylor's Version)","artist_names":"Taylor Swift","path":"/Taylor-swift-blank-space-lyrics"}""",
+        ).jsonObject
+        val sameSongWrongArtist = lyricsJson.parseToJsonElement(
+            """{"title":"Bad Blood (feat. Kendrick Lamar) (Taylor's Version)","artist_names":"Cover Band","path":"/Cover-band-bad-blood-lyrics"}""",
+        ).jsonObject
+        val soloBadBlood = lyricsJson.parseToJsonElement(
+            """{"title":"Bad Blood (Taylor's Version)","artist_names":"Taylor Swift","path":"/Taylor-swift-bad-blood-taylors-version-lyrics"}""",
+        ).jsonObject
+        val featBadBlood = lyricsJson.parseToJsonElement(
+            """{"title":"Bad Blood (feat. Kendrick Lamar) (Taylor's Version)","artist_names":"Taylor Swift","path":"/Taylor-swift-bad-blood-feat-kendrick-lamar-taylors-version-lyrics"}""",
+        ).jsonObject
+
+        val wanted = "Bad Blood (feat. Kendrick Lamar) (Taylor's Version)"
+        assertNull(Genius.bestMatch(listOf(wrongSongSameArtist, sameSongWrongArtist, soloBadBlood), wanted, "Taylor Swift"))
+        assertEquals(featBadBlood, Genius.bestMatch(listOf(wrongSongSameArtist, soloBadBlood, featBadBlood), wanted, "Taylor Swift"))
+
+        val soloLevitating = lyricsJson.parseToJsonElement(
+            """{"title":"Levitating","artist_names":"Dua Lipa","path":"/Dua-lipa-levitating-lyrics"}""",
+        ).jsonObject
+        assertNull(Genius.bestMatch(listOf(soloLevitating), "Levitating (feat. DaBaby)", "Dua Lipa"))
     }
 
     @Test

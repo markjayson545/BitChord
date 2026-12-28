@@ -16,18 +16,21 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.HomeShelf
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
+import com.music.bitchord.data.model.withoutVideos
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.playSongs
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
@@ -53,7 +56,7 @@ fun TvHomeScreen(
 ) {
     val homeState by viewModel.home.collectAsStateWithLifecycle()
     val loadingMore by viewModel.homeLoadingMore.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
+    val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
     var menuSong by remember { mutableStateOf<Song?>(null) }
 
     when (val state = homeState) {
@@ -64,7 +67,10 @@ fun TvHomeScreen(
             modifier = modifier,
         )
         is UiState.Success -> {
-            if (state.data.isEmpty()) {
+            val visibleShelves = remember(state.data, preferMusicOnly) {
+                if (preferMusicOnly) state.data.withoutVideos() else state.data
+            }
+            if (visibleShelves.isEmpty()) {
                 TvEmptyState(
                     title = "Nothing Here Yet",
                     message = "Sign in from Settings, or check your connection, to see your recommendations.",
@@ -72,11 +78,11 @@ fun TvHomeScreen(
                 )
             } else {
                 TvShelfFeed(
-                    shelves = state.data,
+                    shelves = visibleShelves,
                     loadingMore = loadingMore,
                     onNearEnd = { viewModel.loadMoreHome() },
                     onPlaySong = { song ->
-                        scope.launch { mediaController?.playSongs(listOf(song), 0) }
+                        viewModel.viewModelScope.launch { mediaController?.playSongs(listOf(song), 0) }
                         onNavigateToNowPlaying()
                     },
                     onSongMenu = { menuSong = it },
@@ -143,6 +149,16 @@ internal fun TvShelfFeed(
         LaunchedEffect(nearEnd, shelves.size) { if (nearEnd) onNearEnd() }
     }
 
+    val latestOnPlaySong by rememberUpdatedState(onPlaySong)
+    val latestOnNavigateToDetail by rememberUpdatedState(onNavigateToDetail)
+    val latestOnSongMenu by rememberUpdatedState(onSongMenu)
+    val onShelfItem = remember {
+        { item: ShelfItem -> openShelfItem(item, latestOnPlaySong, latestOnNavigateToDetail) }
+    }
+    val onShelfItemMenu = remember {
+        { item: ShelfItem -> item.toSong()?.let { song -> { latestOnSongMenu(song) } } }
+    }
+
     // The first shelf's cards rest just under its title: ContentTop, the title's
     // line, then the row's own top padding. Every focused shelf stops there.
     ProvideTvFeedScrolling(anchor = TvDimensions.ContentTop + 19.dp + 11.dp) {
@@ -166,12 +182,8 @@ internal fun TvShelfFeed(
                 }
             },
         ) { index, shelf ->
-            val onItem: (ShelfItem) -> Unit = { item ->
-                openShelfItem(item, onPlaySong, onNavigateToDetail)
-            }
-            val onItemMenu: (ShelfItem) -> (() -> Unit)? = { item ->
-                item.toSong()?.let { song -> { onSongMenu(song) } }
-            }
+            val onItem = onShelfItem
+            val onItemMenu = onShelfItemMenu
             when {
                 picksFirst && index == 0 -> TvShelf(
                     title = shelf.title,
@@ -240,7 +252,7 @@ private fun HomeShelf.isArtistShelf(): Boolean =
     items.isNotEmpty() && items.count { it.browseId?.startsWith("UC") == true } * 2 > items.size
 
 internal fun ShelfItem.toSong(): Song? = videoId?.let {
-    Song(videoId = it, title = title, artist = subtitle, thumbnailUrl = thumbnailUrl)
+    Song(videoId = it, title = title, artist = subtitle, thumbnailUrl = thumbnailUrl, isVideo = isVideo)
 }
 
 internal fun browseTypeOf(browseId: String): BrowseType = when {

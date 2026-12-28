@@ -15,6 +15,9 @@ import { formatDurationMs, parseDurationTextMs } from './types.js';
 
 const MUSIC_BASE = 'https://music.youtube.com/youtubei/v1';
 const MUSIC_ORIGIN = 'https://music.youtube.com';
+const YOUTUBE_BASE = 'https://www.youtube.com/youtubei/v1';
+const YOUTUBE_ORIGIN = 'https://www.youtube.com';
+const YOUTUBE_WEB_CLIENT_VERSION = '2.20250101.00.00';
 const FALLBACK_CLIENT_VERSION = '1.20250101.01.00';
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
@@ -238,8 +241,15 @@ export function parseTwoRowItem(r: AnyRecord, fallbackArtist?: string): SearchEn
   const browseId: string | undefined = nav?.browseEndpoint?.browseId;
   const isExplicit = isExplicitBadges(r?.subtitleBadges);
   if (videoId && YOUTUBE_ID_RE.test(videoId)) {
+    const musicVideoType: string =
+      nav?.watchEndpoint?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType ?? '';
+    const isVideo =
+      musicVideoType === 'MUSIC_VIDEO_TYPE_OMV' ||
+      musicVideoType === 'MUSIC_VIDEO_TYPE_UGC' ||
+      /\bvideo\b/i.test(subtitle) ||
+      /\bviews\b/i.test(subtitle);
     return {
-      kind: 'song',
+      kind: isVideo ? 'video' : 'song',
       id: videoId,
       videoId,
       title,
@@ -377,6 +387,53 @@ export function mergeSuggestionStations(
   return out;
 }
 
+export function filterMusicOnlySuggestions(
+  res: SearchSuggestionsResponse,
+): SearchSuggestionsResponse {
+  return {
+    queries: [...res.queries],
+    items: res.items.filter((item) => item.kind !== 'video'),
+  };
+}
+
+export function filterMusicOnlySearchPage(page: SearchPageResponse): SearchPageResponse {
+  const items = page.items.filter((item) => item.kind !== 'video');
+  const sections = page.sections
+    ?.filter((section) => section.kind !== 'videos')
+    .map((section) => ({
+      ...section,
+      items: section.items.filter((item) => item.kind !== 'video'),
+    }))
+    .filter((section) => section.items.length > 0);
+  return {
+    items,
+    sections: sections && sections.length > 0 ? sections : undefined,
+    continuation: page.continuation,
+  };
+}
+
+export function filterMusicOnlyShelves(shelves: BrowseShelfDto[]): BrowseShelfDto[] {
+  return shelves
+    .map((shelf) => ({
+      ...shelf,
+      items: shelf.items.filter((item) => item.kind !== 'video'),
+    }))
+    .filter((shelf) => shelf.items.length > 0);
+}
+
+export function filterMusicOnlyBrowse(page: BrowseResponse): BrowseResponse {
+  const tracks =
+    page.kind === 'artist' || page.kind === 'mood'
+      ? page.tracks.filter((t) => !t.isVideo)
+      : [...page.tracks];
+  const shelves = page.shelves ? filterMusicOnlyShelves(page.shelves) : undefined;
+  return {
+    ...page,
+    tracks,
+    shelves: shelves && shelves.length > 0 ? shelves : undefined,
+  };
+}
+
 export interface QuickPickShelf {
   title: string;
   items: SearchEntityDto[];
@@ -435,21 +492,27 @@ export class InnertubeClient {
   private visitorData: string | null = null;
   private sessionFetchedAt = 0;
 
-  private readonly suggestCache = new LruCache<SearchSuggestionsResponse>(200, 60_000);
-  private readonly radioCache = new LruCache<TrackDto[]>(120, 10 * 60_000);
-  private readonly homeCache = new LruCache<QuickPickShelf[]>(8, 10 * 60_000);
+  private readonly suggestCache = new LruCache<SearchSuggestionsResponse>(200, 5 * 60_000);
+  private readonly searchCache = new LruCache<SearchPageResponse>(200, 10 * 60_000);
+  private readonly browseCache = new LruCache<BrowseResponse>(160, 10 * 60_000);
+  private readonly radioCache = new LruCache<TrackDto[]>(200, 30 * 60_000);
+  private readonly homeCache = new LruCache<QuickPickShelf[]>(8, 30 * 60_000);
   private readonly chartsCache = new LruCache<PopularChartsResult>(4, 20 * 60_000);
-  private readonly discoverCache = new LruCache<BrowseShelfDto[]>(40, 10 * 60_000);
+  private readonly discoverCache = new LruCache<BrowseShelfDto[]>(40, 30 * 60_000);
   private readonly moodCache = new LruCache<MoodGenreItem[]>(4, 30 * 60_000);
+  private sessionPromise: Promise<void> | null = null;
+  private sessionRetryAfter = 0;
 
-  private async ensureSession(): Promise<void> {
-    if (this.visitorData && Date.now() - this.sessionFetchedAt < 3 * 3600_000) return;
+  private async refreshSession(): Promise<void> {
     try {
       const res = await fetch(MUSIC_ORIGIN, {
         headers: { 'User-Agent': USER_AGENT, 'Accept-Language': 'en-US,en;q=0.9' },
         signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        this.sessionRetryAfter = Date.now() + 60_000;
+        return;
+      }
       const html = await res.text();
       const verMatch = html.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/);
       if (verMatch?.[1]) this.clientVersion = verMatch[1];
@@ -457,8 +520,29 @@ export class InnertubeClient {
       if (visMatch?.[1]) this.visitorData = visMatch[1];
       this.sessionFetchedAt = Date.now();
     } catch {
-      // Fallback version works for most anonymous Innertube queries.
+      // Fallback version works for most anonymous Innertube queries. Back off
+      // so a failing homepage fetch is not retried before every single post.
+      this.sessionRetryAfter = Date.now() + 60_000;
+    } finally {
+      this.sessionPromise = null;
     }
+  }
+
+  private async ensureSession(): Promise<void> {
+    const fresh = this.visitorData && Date.now() - this.sessionFetchedAt < 3 * 3600_000;
+    if (fresh) return;
+    if (this.visitorData) {
+      // Stale session: keep posting with it and refresh in the background
+      // instead of blocking the request on a homepage fetch.
+      if (!this.sessionPromise && Date.now() >= this.sessionRetryAfter) {
+        this.sessionPromise = this.refreshSession();
+      }
+      return;
+    }
+    if (this.sessionPromise) return this.sessionPromise;
+    if (Date.now() < this.sessionRetryAfter) return;
+    this.sessionPromise = this.refreshSession();
+    return this.sessionPromise;
   }
 
   private async post(endpoint: string, body: AnyRecord, timeoutMs = 8000): Promise<AnyRecord> {
@@ -507,9 +591,7 @@ export class InnertubeClient {
   async searchSuggestions(input: string): Promise<SearchSuggestionsResponse> {
     const q = input.trim();
     if (!q) return { queries: [], items: [] };
-    const cached = this.suggestCache.get(q.toLowerCase());
-    if (cached) return cached;
-
+    return this.suggestCache.fetchThroughSWR(q.toLowerCase(), async () => {
     const data = await this.post('music/get_search_suggestions', { input: q }, 5000);
     const sections: AnyRecord[] = data?.contents ?? [];
     const queries: string[] = [];
@@ -540,11 +622,27 @@ export class InnertubeClient {
     }
 
     const result = { queries: Array.from(new Set(queries)).slice(0, 6), items: finalItems.slice(0, 8) };
-    this.suggestCache.set(q.toLowerCase(), result);
     return result;
+    }, 10 * 60_000);
   }
 
   async search(
+    query: string,
+    filter: SearchFilter = 'all',
+    continuation?: string,
+  ): Promise<SearchPageResponse> {
+    const key = `${filter}|${query.trim().toLowerCase()}|${continuation ?? ''}`;
+    const page = await this.searchCache.fetchThroughSWR(
+      key,
+      () => this.searchUncached(query, filter, continuation),
+      30 * 60_000,
+    );
+    // Callers annotate/filter the returned page in place; hand out a copy so
+    // the cached entry stays pristine.
+    return structuredClone(page);
+  }
+
+  private async searchUncached(
     query: string,
     filter: SearchFilter = 'all',
     continuation?: string,
@@ -740,6 +838,16 @@ export class InnertubeClient {
   }
 
   async browse(browseId: string, params?: string): Promise<BrowseResponse> {
+    const key = `${browseId}|${params ?? ''}`;
+    const page = await this.browseCache.fetchThroughSWR(
+      key,
+      () => this.browseUncached(browseId, params),
+      30 * 60_000,
+    );
+    return structuredClone(page);
+  }
+
+  private async browseUncached(browseId: string, params?: string): Promise<BrowseResponse> {
     const data = await this.post('browse', params ? { browseId, params } : { browseId }, 8000);
     const kind: BrowseResponse['kind'] = browseId.startsWith('UC')
       ? 'artist'
@@ -874,9 +982,7 @@ export class InnertubeClient {
 
   async radio(videoId: string): Promise<TrackDto[]> {
     if (!YOUTUBE_ID_RE.test(videoId)) return [];
-    const cached = this.radioCache.get(videoId);
-    if (cached) return cached;
-
+    return this.radioCache.fetchThroughSWR(videoId, async () => {
     const data = await this.post(
       'next',
       {
@@ -904,13 +1010,12 @@ export class InnertubeClient {
         out.push(track);
       }
     }
-    this.radioCache.set(videoId, out);
     return out;
+    }, 30 * 60_000);
   }
 
   private async fetchShelves(browseId: string): Promise<QuickPickShelf[]> {
-    const cached = this.homeCache.get(browseId);
-    if (cached) return cached;
+    return this.homeCache.fetchThroughSWR(browseId, async () => {
     const data = await this.post('browse', { browseId }, 7000);
     const tabs: AnyRecord[] =
       data?.contents?.singleColumnBrowseResultsRenderer?.tabs ?? [];
@@ -933,8 +1038,8 @@ export class InnertubeClient {
       }
       if (items.length > 0) shelves.push({ title, items });
     }
-    this.homeCache.set(browseId, shelves);
     return shelves;
+    }, 60 * 60_000);
   }
 
   async quickPicks(excludeIds: Set<string> = new Set()): Promise<TrackDto[]> {
@@ -956,8 +1061,7 @@ export class InnertubeClient {
   }
 
   async popularCharts(): Promise<PopularChartsResult> {
-    const cached = this.chartsCache.get('charts');
-    if (cached) return cached;
+    const fetched = (await this.chartsCache.fetchThroughSWR('charts', async () => {
 
     const toTrack = (item: SearchEntityDto): TrackDto | null => {
       if (!item.videoId) return null;
@@ -1035,10 +1139,10 @@ export class InnertubeClient {
       chartPlaylists: chartPlaylists.slice(0, 12),
       newAlbums: newAlbums.slice(0, 16),
     };
-    if (dedupedTracks.length > 0 || topArtists.length > 0 || chartPlaylists.length > 0) {
-      this.chartsCache.set('charts', result);
-    }
-    return result;
+    const hasData = dedupedTracks.length > 0 || topArtists.length > 0 || chartPlaylists.length > 0;
+    return hasData ? result : undefined;
+    }, 60 * 60_000)) as PopularChartsResult | undefined;
+    return fetched ?? { trendingTracks: [], topArtists: [], chartPlaylists: [], newAlbums: [] };
   }
 
   async discoverShelves(
@@ -1053,8 +1157,7 @@ export class InnertubeClient {
     const seedArtist = guestTopArtist || nowPlayingArtist;
     const fromGuestTaste = Boolean(guestTopArtist);
     const cacheKey = `${seedArtist.toLowerCase()}|${fromGuestTaste ? 'g' : 'n'}|${nowPlayingArtist.toLowerCase()}`;
-    const cached = this.discoverCache.get(cacheKey);
-    if (cached) return cached;
+    const fetched = (await this.discoverCache.fetchThroughSWR(cacheKey, async () => {
 
     const [homeRes, releasesRes, chartsRes, artistAlbumsRes, relatedArtistsRes] = await Promise.allSettled([
       this.fetchShelves('FEmusic_home'),
@@ -1137,13 +1240,13 @@ export class InnertubeClient {
       });
     }
 
-    this.discoverCache.set(cacheKey, result);
-    return result;
+    return result.length > 0 ? result : undefined;
+    }, 60 * 60_000)) as BrowseShelfDto[] | undefined;
+    return fetched ?? [];
   }
 
   async moodGenres(): Promise<MoodGenreItem[]> {
-    const cached = this.moodCache.get('all');
-    if (cached) return cached;
+    const fetched = (await this.moodCache.fetchThroughSWR('all', async () => {
     try {
       const data = await this.post('browse', { browseId: 'FEmusic_moods_and_genres' }, 7000);
       const sections: AnyRecord[] =
@@ -1166,11 +1269,12 @@ export class InnertubeClient {
         }
       }
       const trimmed = moods.slice(0, 16);
-      this.moodCache.set('all', trimmed);
-      return trimmed;
+      return trimmed.length > 0 ? trimmed : undefined;
     } catch {
-      return [];
+      return undefined;
     }
+    }, 60 * 60_000)) as MoodGenreItem[] | undefined;
+    return fetched ?? [];
   }
 
   /** YouTube Music's own Lyrics tab fallback for exact videoId (mirrors YouTubeMusicLyrics). */
@@ -1224,6 +1328,277 @@ export class InnertubeClient {
       return null;
     }
   }
+
+  /**
+   * Timed captions/subtitles for a YouTube video (manual creator captions
+   * preferred, falling back to auto-generated ASR captions and transcript).
+   * Mirrors BitChord's `YouTubeVideoCaptions.captions(videoId)`.
+   */
+  async captions(videoId: string): Promise<LyricLineDto[] | null> {
+    if (!YOUTUBE_ID_RE.test(videoId)) return null;
+    try {
+      const playerRes = await fetch(`${YOUTUBE_BASE}/player?prettyPrint=false`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: YOUTUBE_ORIGIN,
+          Referer: `${YOUTUBE_ORIGIN}/watch?v=${videoId}`,
+          'User-Agent': USER_AGENT,
+          'X-YouTube-Client-Name': '1',
+          'X-YouTube-Client-Version': YOUTUBE_WEB_CLIENT_VERSION,
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: YOUTUBE_WEB_CLIENT_VERSION,
+              hl: 'en',
+              gl: 'US',
+            },
+          },
+          videoId,
+        }),
+        signal: AbortSignal.timeout(6000),
+      });
+
+      if (playerRes.ok) {
+        const playerJson = (await playerRes.json()) as AnyRecord;
+        const rawTracks: AnyRecord[] =
+          playerJson?.captions?.playerCaptionsTracklistRenderer?.captionTracks ??
+          findNestedArray(playerJson, 'captionTracks') ??
+          [];
+        const tracks: CaptionTrackInfo[] = rawTracks
+          .map((obj) => {
+            const baseUrl = typeof obj?.baseUrl === 'string' ? obj.baseUrl.trim() : '';
+            if (!baseUrl) return null;
+            const languageCode = typeof obj?.languageCode === 'string' ? obj.languageCode.trim() : '';
+            const kind = typeof obj?.kind === 'string' ? obj.kind.trim() : '';
+            const vssId = typeof obj?.vssId === 'string' ? obj.vssId.trim() : '';
+            const isAutoGenerated =
+              kind.toLowerCase() === 'asr' || vssId.toLowerCase().startsWith('a.');
+            return { baseUrl, languageCode, isAutoGenerated };
+          })
+          .filter((t): t is CaptionTrackInfo => t !== null);
+
+        const preferred = selectCaptionTrack(tracks, 'en');
+        const candidates = preferred
+          ? [preferred, ...tracks.filter((t) => t !== preferred).slice(0, 1)]
+          : [];
+        for (const track of candidates) {
+          const url = captionJson3Url(track.baseUrl);
+          const capRes = await fetch(url, {
+            headers: { 'User-Agent': USER_AGENT, 'Accept-Language': 'en-US,en;q=0.9' },
+            signal: AbortSignal.timeout(5000),
+          }).catch(() => null);
+          if (!capRes?.ok) continue;
+          const body = await capRes.text();
+          const lines = parseJson3Captions(body) ?? parseXmlCaptions(body);
+          if (lines && lines.length > 0) return lines;
+        }
+      }
+    } catch {
+      // Fall through to get_transcript below.
+    }
+
+    try {
+      const trRes = await fetch(`${YOUTUBE_BASE}/get_transcript?prettyPrint=false`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: YOUTUBE_ORIGIN,
+          Referer: `${YOUTUBE_ORIGIN}/watch?v=${videoId}`,
+          'User-Agent': USER_AGENT,
+          'X-YouTube-Client-Name': '1',
+          'X-YouTube-Client-Version': YOUTUBE_WEB_CLIENT_VERSION,
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: YOUTUBE_WEB_CLIENT_VERSION,
+              hl: 'en',
+              gl: 'US',
+            },
+          },
+          params: encodeTranscriptParams(videoId),
+        }),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!trRes.ok) return null;
+      const trJson = (await trRes.json()) as AnyRecord;
+      return parseTranscriptCues(trJson);
+    } catch {
+      return null;
+    }
+  }
+}
+
+interface CaptionTrackInfo {
+  baseUrl: string;
+  languageCode: string;
+  isAutoGenerated: boolean;
+}
+
+function selectCaptionTrack(tracks: CaptionTrackInfo[], preferredLang: string): CaptionTrackInfo | null {
+  if (tracks.length === 0) return null;
+  const manual = tracks.filter((t) => !t.isAutoGenerated);
+  const pool = manual.length > 0 ? manual : tracks;
+  const pref = preferredLang.trim().toLowerCase().replace(/_/g, '-');
+  const prefBase = pref.split('-')[0];
+  if (pref) {
+    const exact = pool.find((t) => t.languageCode.toLowerCase().replace(/_/g, '-') === pref);
+    if (exact) return exact;
+    const sameBase = pool.find(
+      (t) => t.languageCode.toLowerCase().replace(/_/g, '-').split('-')[0] === prefBase,
+    );
+    if (sameBase) return sameBase;
+  }
+  const en = pool.find((t) => {
+    const code = t.languageCode.toLowerCase().replace(/_/g, '-');
+    return code === 'en' || code.startsWith('en-');
+  });
+  return en ?? pool[0] ?? null;
+}
+
+function captionJson3Url(baseUrl: string): string {
+  if (/([?&])fmt=[^&]*/.test(baseUrl)) {
+    return baseUrl.replace(/([?&])fmt=[^&]*/, '$1fmt=json3');
+  }
+  return baseUrl.includes('?') ? `${baseUrl}&fmt=json3` : `${baseUrl}?fmt=json3`;
+}
+
+function isInstrumentalCaption(text: string): boolean {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return true;
+  return /^[♪♫♬\s[\]()•·\-–—music]+$/i.test(cleaned) && /[♪♫♬]/.test(cleaned);
+}
+
+function decodeCaptionEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => {
+      const code = Number.parseInt(n, 10);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+    });
+}
+
+function parseJson3Captions(body: string): LyricLineDto[] | null {
+  try {
+    const root = JSON.parse(body) as AnyRecord;
+    const events: AnyRecord[] = Array.isArray(root?.events) ? root.events : [];
+    const lines: LyricLineDto[] = [];
+    for (const ev of events) {
+      const startMs = Number(ev?.tStartMs);
+      if (!Number.isFinite(startMs)) continue;
+      const durMs = Number(ev?.dDurationMs);
+      const segs: AnyRecord[] = Array.isArray(ev?.segs) ? ev.segs : [];
+      if (segs.length === 0) continue;
+      const raw = segs.map((s) => (typeof s?.utf8 === 'string' ? s.utf8 : '')).join('');
+      const text = raw
+        .replace(/\r?\n/g, '\n')
+        .split('\n')
+        .map((l) => l.replace(/[ \t\u00A0]+/g, ' ').trim())
+        .filter(Boolean)
+        .join('\n');
+      if (isInstrumentalCaption(text)) continue;
+      lines.push({
+        timeMs: Math.max(0, Math.round(startMs)),
+        endTimeMs: Number.isFinite(durMs) && durMs > 0 ? Math.round(startMs + durMs) : undefined,
+        text,
+      });
+    }
+    return lines.length > 0 ? lines.sort((a, b) => a.timeMs - b.timeMs) : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseXmlCaptions(body: string): LyricLineDto[] | null {
+  const lines: LyricLineDto[] = [];
+  const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = textRe.exec(body)) !== null) {
+    const attrs = match[1] ?? '';
+    const startSec = Number.parseFloat(attrs.match(/\bstart="([^"]+)"/i)?.[1] ?? '');
+    if (!Number.isFinite(startSec)) continue;
+    const durSec = Number.parseFloat(attrs.match(/\bdur="([^"]+)"/i)?.[1] ?? '');
+    const text = decodeCaptionEntities((match[2] ?? '').replace(/<[^>]+>/g, ''))
+      .replace(/[ \t\u00A0]+/g, ' ')
+      .trim();
+    if (isInstrumentalCaption(text)) continue;
+    const startMs = Math.max(0, Math.round(startSec * 1000));
+    lines.push({
+      timeMs: startMs,
+      endTimeMs: Number.isFinite(durSec) && durSec > 0 ? Math.round(startMs + durSec * 1000) : undefined,
+      text,
+    });
+  }
+  if (lines.length === 0) {
+    const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
+    while ((match = pRe.exec(body)) !== null) {
+      const attrs = match[1] ?? '';
+      const startMs = Number.parseInt(attrs.match(/\bt="([^"]+)"/i)?.[1] ?? '', 10);
+      if (!Number.isFinite(startMs)) continue;
+      const durMs = Number.parseInt(attrs.match(/\bd="([^"]+)"/i)?.[1] ?? '', 10);
+      const text = decodeCaptionEntities((match[2] ?? '').replace(/<[^>]+>/g, ''))
+        .replace(/[ \t\u00A0]+/g, ' ')
+        .trim();
+      if (isInstrumentalCaption(text)) continue;
+      lines.push({
+        timeMs: Math.max(0, startMs),
+        endTimeMs: Number.isFinite(durMs) && durMs > 0 ? startMs + durMs : undefined,
+        text,
+      });
+    }
+  }
+  return lines.length > 0 ? lines.sort((a, b) => a.timeMs - b.timeMs) : null;
+}
+
+function parseTranscriptCues(root: AnyRecord): LyricLineDto[] | null {
+  const cues: AnyRecord[] = [];
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const obj = node as AnyRecord;
+    if (obj.transcriptCueRenderer && typeof obj.transcriptCueRenderer === 'object') {
+      cues.push(obj.transcriptCueRenderer);
+    }
+    for (const v of Object.values(obj)) walk(v);
+  };
+  walk(root);
+  const lines: LyricLineDto[] = [];
+  for (const cue of cues) {
+    const startMs = Number.parseInt(String(cue?.startOffsetMs ?? ''), 10);
+    if (!Number.isFinite(startMs)) continue;
+    const durMs = Number.parseInt(String(cue?.durationMs ?? ''), 10);
+    const text = textOf(cue?.cue).replace(/[ \t\u00A0]+/g, ' ').trim();
+    if (isInstrumentalCaption(text)) continue;
+    lines.push({
+      timeMs: Math.max(0, startMs),
+      endTimeMs: Number.isFinite(durMs) && durMs > 0 ? startMs + durMs : undefined,
+      text,
+    });
+  }
+  return lines.length > 0 ? lines.sort((a, b) => a.timeMs - b.timeMs) : null;
+}
+
+function encodeTranscriptParams(videoId: string): string {
+  // Minimal protobuf encoding for field 1 (string) = videoId.
+  const idBytes = Buffer.from(videoId, 'utf8');
+  return Buffer.concat([Buffer.from([0x0a, idBytes.length]), idBytes]).toString('base64');
 }
 
 function findNestedArray(node: unknown, key: string): AnyRecord[] | null {

@@ -18,6 +18,7 @@ const INITIAL_STATE: TvStateSnapshot = {
   karaokeActive: false,
   vocalLevel: 0.2,
   allowPlayNext: true,
+  preferMusicOnly: true,
   guestCount: 0,
   nowPlaying: null,
   queue: [],

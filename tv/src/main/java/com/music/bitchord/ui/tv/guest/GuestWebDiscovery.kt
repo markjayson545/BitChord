@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import com.music.bitchord.data.Http
+import com.music.bitchord.ui.tv.DeviceType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -67,7 +68,8 @@ object GuestWebDiscovery {
     const val SERVICE_TYPE = "_bitchord-karaoke-web._tcp."
 
     private const val TCP_TIMEOUT_MS = 260
-    private const val MAX_CONCURRENCY = 64
+    private const val MAX_CONCURRENCY = 48
+    private const val LOW_RAM_MAX_CONCURRENCY = 16
     private const val EMIT_INTERVAL = 16
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -92,11 +94,33 @@ object GuestWebDiscovery {
         context: Context,
         extraCandidateUrls: List<String> = emptyList(),
         port: Int = DEFAULT_PORT,
+        maxConcurrency: Int = if (DeviceType.isLowRam(context)) LOW_RAM_MAX_CONCURRENCY else MAX_CONCURRENCY,
     ): Flow<GuestWebDiscoveryState> = channelFlow {
-        val candidates = buildCandidates(port, extraCandidateUrls)
-        val total = candidates.size
+        val explicitCandidates = buildExplicitCandidates(port, extraCandidateUrls)
         val found = ConcurrentHashMap<String, DiscoveredGuestWebServer>()
         val scanned = AtomicInteger(0)
+
+        // Probe explicit saved/derived candidates first so a hit never sweeps the /24 subnet.
+        if (explicitCandidates.isNotEmpty()) {
+            for (candidate in explicitCandidates) {
+                val hit = probeUrl(candidate.url, candidate.source, probeClient)
+                if (hit != null) {
+                    found[hit.url] = hit
+                    send(
+                        GuestWebDiscoveryState(
+                            scanning = false,
+                            scanned = 1,
+                            total = explicitCandidates.size,
+                            servers = listOf(hit),
+                        ),
+                    )
+                    return@channelFlow
+                }
+            }
+        }
+
+        val candidates = buildCandidates(port, extraCandidateUrls)
+        val total = candidates.size
 
         fun sortedServers(): List<DiscoveredGuestWebServer> = found.values.sortedWith(
             compareBy<DiscoveredGuestWebServer> {
@@ -219,7 +243,7 @@ object GuestWebDiscovery {
         }
 
         try {
-            val semaphore = Semaphore(MAX_CONCURRENCY)
+            val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
             coroutineScope {
                 candidates.map { candidate ->
                     async(Dispatchers.IO) {
@@ -306,6 +330,24 @@ object GuestWebDiscovery {
         runCatching {
             nsdManager.resolveService(serviceInfo, resolveListener)
         }
+    }
+
+    private fun buildExplicitCandidates(port: Int, extraCandidateUrls: List<String>): List<Candidate> {
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<Candidate>(extraCandidateUrls.size)
+        extraCandidateUrls.forEach { rawUrl ->
+            val normalized = TvGuestBridge.normalizeHttpUrl(rawUrl)
+            if (normalized.isBlank() || !seen.add(normalized)) return@forEach
+            val parsed = runCatching { URI(normalized) }.getOrNull()
+            val resolvedPort = when {
+                parsed == null -> port
+                parsed.port > 0 -> parsed.port
+                parsed.scheme.equals("https", ignoreCase = true) -> 443
+                else -> 80
+            }
+            result.add(Candidate(normalized, parsed?.host, resolvedPort, requireTcpPrecheck = false, source = "Saved"))
+        }
+        return result
     }
 
     private fun buildCandidates(port: Int, extraCandidateUrls: List<String>): List<Candidate> {

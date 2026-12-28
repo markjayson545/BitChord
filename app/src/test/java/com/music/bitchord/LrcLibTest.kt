@@ -2,7 +2,12 @@ package com.music.bitchord
 
 import com.music.bitchord.data.lyrics.LrcLib
 import com.music.bitchord.data.lyrics.LyricLine
+import com.music.bitchord.data.lyrics.LyricsQuery
+import com.music.bitchord.data.lyrics.lyricsJson
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -126,5 +131,27 @@ class LrcLibTest {
         assertEquals(listOf("earlier", "later"), lines.words())
         val sung = lines.filterNot { it.isGap }
         assertTrue(sung[0].timeMs < sung[1].timeMs)
+    }
+
+    @Test
+    fun `search hit picker rejects solo bad blood for feat kendrick`() {
+        val solo = lyricsJson.parseToJsonElement(
+            """{"trackName":"Bad Blood (Taylor's Version)","artistName":"Taylor Swift","duration":211,"syncedLyrics":"[00:01.00]solo"}""",
+        ).jsonObject
+        val feat = lyricsJson.parseToJsonElement(
+            """{"trackName":"Bad Blood (Taylor's Version)","artistName":"Taylor Swift, Kendrick Lamar","duration":200,"syncedLyrics":"[00:01.00]feat"}""",
+        ).jsonObject
+        val query = LyricsQuery.from("Bad Blood (feat. Kendrick Lamar) (Taylor's Version)", "Taylor Swift", durationMs = 200_000L)
+        assertNull(LrcLib.pickBestSearchHit(listOf(solo), query))
+        assertEquals("[00:01.00]feat", LrcLib.pickBestSearchHit(listOf(solo, feat), query))
+    }
+
+    @Test
+    fun `search hit picker enforces duration cap and skips wrong track when duration unknown`() {
+        val tooLong = lyricsJson.parseToJsonElement(
+            """{"trackName":"Song","artistName":"Artist","duration":250,"syncedLyrics":"[00:01.00]long"}""",
+        ).jsonObject
+        val query = LyricsQuery.from("Song", "Artist", durationMs = 200_000L)
+        assertNull(LrcLib.pickBestSearchHit(listOf(tooLong), query))
     }
 }

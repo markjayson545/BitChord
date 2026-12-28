@@ -138,6 +138,7 @@ export interface TvStateSnapshot {
   vocalLevel: number;
   allowPlayNext: boolean;
   playNextLimit?: number;
+  preferMusicOnly?: boolean;
   guestCount: number;
   nowPlaying: TrackDto | null;
   nowPlayingOwnerId?: string;

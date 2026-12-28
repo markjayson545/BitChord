@@ -544,8 +544,12 @@ fun BitChordTvTheme(
     val reduceDynamicBlur by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val isLowRam = remember(context) { DeviceType.isLowRam(context) }
-    val perfConfig = remember(isLowRam, reduceAnimation, reduceDynamicBlur) {
-        TvPerformanceConfig(isLowRam, reduceAnimation, reduceDynamicBlur)
+    val videoTier = remember(context) {
+        (com.music.bitchord.ui.tv.TvVideoProfile.cached
+            ?: com.music.bitchord.ui.tv.TvVideoProfile.resolve(context)).tier
+    }
+    val perfConfig = remember(isLowRam, reduceAnimation, reduceDynamicBlur, videoTier) {
+        TvPerformanceConfig(isLowRam, reduceAnimation, reduceDynamicBlur, videoTier)
     }
 
     val palette = when (tvThemeId.lowercase()) {
@@ -554,21 +558,23 @@ fun BitChordTvTheme(
         else -> TvDarkPalette // Dynamic Artwork (default) — light/white mode removed
     }
 
-    val colorScheme = darkColorScheme(
-        primary = palette.accentRed,
-        onPrimary = Color.Black,
-        primaryContainer = palette.surfaceVariant,
-        onPrimaryContainer = palette.textPrimary,
-        secondary = palette.accentPink,
-        onSecondary = Color.Black,
-        background = palette.background,
-        onBackground = palette.textPrimary,
-        surface = palette.surface,
-        onSurface = palette.textPrimary,
-        surfaceVariant = palette.surfaceVariant,
-        onSurfaceVariant = palette.textSecondary,
-        border = palette.borderSubtle,
-    )
+    val colorScheme = remember(palette) {
+        darkColorScheme(
+            primary = palette.accentRed,
+            onPrimary = Color.Black,
+            primaryContainer = palette.surfaceVariant,
+            onPrimaryContainer = palette.textPrimary,
+            secondary = palette.accentPink,
+            onSecondary = Color.Black,
+            background = palette.background,
+            onBackground = palette.textPrimary,
+            surface = palette.surface,
+            onSurface = palette.textPrimary,
+            surfaceVariant = palette.surfaceVariant,
+            onSurfaceVariant = palette.textSecondary,
+            border = palette.borderSubtle,
+        )
+    }
 
     val typography = remember(palette) {
         createTvTypography(palette)

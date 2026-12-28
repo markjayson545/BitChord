@@ -354,15 +354,13 @@ object TvGuestBridge {
         }
     }
 
-    /** Called from TvApp whenever configuration, MediaController, or PlayerState updates. */
+    /** Called from TvApp whenever configuration or MediaController updates. */
     fun bind(
         enabled: Boolean,
         serverUrl: String,
         mediaController: MediaController?,
-        playerState: PlayerState,
     ) {
         controllerRef = mediaController
-        latestPlayerState = playerState
         attachListener(if (enabled) mediaController else null)
 
         val normalized = normalizeHttpUrl(serverUrl)
@@ -379,6 +377,20 @@ object TvGuestBridge {
             activeServerUrl = normalized
             reconnect(normalized)
         } else {
+            publishState(force = false)
+        }
+    }
+
+    /** Called via SideEffect from TvApp so PlayerState updates never re-run the bind LaunchedEffect. */
+    fun updatePlayerState(playerState: PlayerState) {
+        val prev = latestPlayerState
+        latestPlayerState = playerState
+        if (sendFrame == null) return
+        if (prev?.song?.videoId != playerState.song?.videoId ||
+            prev?.isPlaying != playerState.isPlaying ||
+            prev?.queueIndex != playerState.queueIndex ||
+            prev?.queue !== playerState.queue
+        ) {
             publishState(force = false)
         }
     }
@@ -426,6 +438,7 @@ object TvGuestBridge {
                                     put("deviceName", deviceName)
                                     put("allowPlayNext", TvSettings.guestAllowPlayNext.value)
                                     put("playNextLimit", TvSettings.guestPlayNextLimit.value)
+                                    put("preferMusicOnly", AppSettings.preferMusicOnly.value)
                                     put("karaokeAvailable", isKaraokeAvailable())
                                     put("karaokeActive", AppSettings.karaokeEnabled.value)
                                     put("karaokeStatus", helloStatus)
@@ -450,10 +463,11 @@ object TvGuestBridge {
                                 AppSettings.karaokeMix,
                                 AppSettings.karaokeStatus,
                                 RemoteKaraokeClient.progress,
-                            ) { enabled, mix, status, progress ->
+                                AppSettings.preferMusicOnly,
+                            ) { enabled, mix, status, progress, musicOnly ->
                                 val vocalPct = (mix.vocals.coerceIn(0f, 1f) * 100f).toInt()
                                 val progressStep = progress?.coerceIn(0f, 1f)?.let { (it * 20f).toInt() } ?: -1
-                                "$enabled|$vocalPct|${karaokeStatusWire(status)}|$progressStep"
+                                "$enabled|$vocalPct|${karaokeStatusWire(status)}|$progressStep|$musicOnly"
                             }
                                 .distinctUntilChanged()
                                 .collect {
@@ -653,10 +667,13 @@ object TvGuestBridge {
         }
     }
 
+    private var publishJob: Job? = null
+
     private fun publishStateOnMain(force: Boolean) {
         val sender = sendFrame ?: return
         val state = latestPlayerState ?: return
         val controller = controllerRef?.takeIf { it.isConnected }
+        // Read lightweight MediaController fields on Main, then build sig & JSON off-main.
         val positionMs = (controller?.currentPosition ?: state.position.positionMs).coerceAtLeast(0L)
         val controllerDur = controller?.duration?.takeIf { it > 0L } ?: 0L
         val durationMs = if (controllerDur > 0L) controllerDur else state.durationMs.coerceAtLeast(0L)
@@ -675,107 +692,117 @@ object TvGuestBridge {
         val karaokeOn = AppSettings.karaokeEnabled.value
         val karaokeStatus = karaokeStatusWire(AppSettings.karaokeStatus.value)
         val karaokeProgress = RemoteKaraokeClient.progress.value?.coerceIn(0f, 1f)
-        val karaokeProgressStep = karaokeProgress?.let { (it * 20f).toInt() } ?: -1
         val vocalLevel = AppSettings.karaokeMix.value.vocals.coerceIn(0f, 1f)
-        val vocalPct = (vocalLevel * 100f).toInt()
-        val song = state.song
-        val start = (state.queueIndex - 1).coerceAtLeast(0)
-        val end = (state.queueIndex + MAX_REPORTED_QUEUE).coerceAtMost(state.queue.size - 1)
-        val queueSlice = if (state.queue.isNotEmpty() && end >= start) state.queue.subList(start, end + 1) else emptyList()
-
-        val sig = buildString {
-            append(song?.videoId).append('|')
-            append(playing).append('|')
-            append(buffering).append('|')
-            append(durationMs).append('|')
-            append(state.queueIndex).append('|')
-            append(karaokeAvail).append('|')
-            append(karaokeOn).append('|')
-            append(karaokeStatus).append('|')
-            append(karaokeProgressStep).append('|')
-            append(vocalPct).append('|')
-            append(TvSettings.guestAllowPlayNext.value).append('|')
-            append(TvSettings.guestPlayNextLimit.value).append('|')
-            queueSlice.forEach { append(it.videoId).append(',').append(it.queueTier.name).append(';') }
-        }
-        val nowMono = SystemClock.elapsedRealtime()
-        val expectedPos = if (lastSentPlaying) {
-            lastSentPosMs + ((nowMono - lastSentMonoMs) * lastSentRate).toLong()
-        } else {
-            lastSentPosMs
-        }
-        val drifted = abs(expectedPos - positionMs) > DRIFT_MS
-        val now = System.currentTimeMillis()
-        if (!force && sig == lastStateSignature && !drifted && now - lastSentAtMs < 5_000) return
-        lastStateSignature = sig
-        lastSentAtMs = now
-        lastSentMonoMs = nowMono
-        lastSentPosMs = positionMs
-        lastSentPlaying = playing
-        lastSentRate = rate
-
+        val allowPlayNext = TvSettings.guestAllowPlayNext.value
+        val playNextLimit = TvSettings.guestPlayNextLimit.value
+        val preferMusicOnly = AppSettings.preferMusicOnly.value
         val deviceName = friendlyDeviceName(TvSettings.tvNickname.value, Build.MODEL)
+        val song = state.song
+        val queue = state.queue
+        val queueIndex = state.queueIndex
 
-        val jsonPayload = buildJsonObject {
-            put("type", "tv_state")
-            put("deviceName", deviceName)
-            put("playing", playing)
-            put("buffering", buffering)
-            put("active", song != null)
-            put("positionMs", positionMs)
-            put("durationMs", durationMs)
-            put("rate", rate.toDouble())
-            put("karaokeAvailable", karaokeAvail)
-            put("karaokeActive", karaokeOn)
-            put("karaokeStatus", karaokeStatus)
-            if (karaokeProgress != null) {
-                put("karaokeProgress", karaokeProgress.toDouble())
+        publishJob?.cancel()
+        publishJob = scope.launch(Dispatchers.Default) {
+            val karaokeProgressStep = karaokeProgress?.let { (it * 20f).toInt() } ?: -1
+            val vocalPct = (vocalLevel * 100f).toInt()
+            val start = (queueIndex - 1).coerceAtLeast(0)
+            val end = (queueIndex + MAX_REPORTED_QUEUE).coerceAtMost(queue.size - 1)
+            val queueSlice = if (queue.isNotEmpty() && end >= start) queue.subList(start, end + 1) else emptyList()
+
+            val sig = buildString {
+                append(song?.videoId).append('|')
+                append(playing).append('|')
+                append(buffering).append('|')
+                append(durationMs).append('|')
+                append(queueIndex).append('|')
+                append(karaokeAvail).append('|')
+                append(karaokeOn).append('|')
+                append(karaokeStatus).append('|')
+                append(karaokeProgressStep).append('|')
+                append(vocalPct).append('|')
+                append(allowPlayNext).append('|')
+                append(playNextLimit).append('|')
+                append(preferMusicOnly).append('|')
+                queueSlice.forEach { append(it.videoId).append(',').append(it.queueTier.name).append(';') }
             }
-            put("vocalLevel", vocalLevel.toDouble())
-            put("allowPlayNext", TvSettings.guestAllowPlayNext.value)
-            put("playNextLimit", TvSettings.guestPlayNextLimit.value)
-            put("currentIndex", state.queueIndex)
-            if (song != null) {
+            val nowMono = SystemClock.elapsedRealtime()
+            val expectedPos = if (lastSentPlaying) {
+                lastSentPosMs + ((nowMono - lastSentMonoMs) * lastSentRate).toLong()
+            } else {
+                lastSentPosMs
+            }
+            val drifted = abs(expectedPos - positionMs) > DRIFT_MS
+            val now = System.currentTimeMillis()
+            if (!force && sig == lastStateSignature && !drifted && now - lastSentAtMs < 5_000) return@launch
+            lastStateSignature = sig
+            lastSentAtMs = now
+            lastSentMonoMs = nowMono
+            lastSentPosMs = positionMs
+            lastSentPlaying = playing
+            lastSentRate = rate
+
+            val jsonPayload = buildJsonObject {
+                put("type", "tv_state")
+                put("deviceName", deviceName)
+                put("playing", playing)
+                put("buffering", buffering)
+                put("active", song != null)
+                put("positionMs", positionMs)
+                put("durationMs", durationMs)
+                put("rate", rate.toDouble())
+                put("karaokeAvailable", karaokeAvail)
+                put("karaokeActive", karaokeOn)
+                put("karaokeStatus", karaokeStatus)
+                if (karaokeProgress != null) {
+                    put("karaokeProgress", karaokeProgress.toDouble())
+                }
+                put("vocalLevel", vocalLevel.toDouble())
+                put("allowPlayNext", allowPlayNext)
+                put("playNextLimit", playNextLimit)
+                put("preferMusicOnly", preferMusicOnly)
+                put("currentIndex", queueIndex)
+                if (song != null) {
+                    put(
+                        "nowPlaying",
+                        buildJsonObject {
+                            put("videoId", song.videoId)
+                            put("title", song.title)
+                            put("artist", song.artist)
+                            song.albumName?.let { put("album", it) }
+                            song.thumbnailUrl?.let { put("thumbnailUrl", it) }
+                            if (durationMs > 0L) put("durationMs", durationMs)
+                            song.durationText?.let { put("durationText", it) }
+                            put("isVideo", song.isVideo)
+                            song.isExplicit?.let { put("isExplicit", it) }
+                        },
+                    )
+                }
                 put(
-                    "nowPlaying",
-                    buildJsonObject {
-                        put("videoId", song.videoId)
-                        put("title", song.title)
-                        put("artist", song.artist)
-                        song.albumName?.let { put("album", it) }
-                        song.thumbnailUrl?.let { put("thumbnailUrl", it) }
-                        if (durationMs > 0L) put("durationMs", durationMs)
-                        song.durationText?.let { put("durationText", it) }
-                        put("isVideo", song.isVideo)
-                        song.isExplicit?.let { put("isExplicit", it) }
+                    "queue",
+                    buildJsonArray {
+                        queueSlice.forEachIndexed { offset, item ->
+                            val absIndex = start + offset
+                            add(
+                                buildJsonObject {
+                                    put("index", absIndex)
+                                    put("videoId", item.videoId)
+                                    put("title", item.title)
+                                    put("artist", item.artist)
+                                    item.albumName?.let { put("album", it) }
+                                    item.thumbnailUrl?.let { put("thumbnailUrl", it) }
+                                    item.durationText?.let { put("durationText", it) }
+                                    put("tier", item.queueTier.name)
+                                    put("isCurrent", absIndex == queueIndex)
+                                    put("isVideo", item.isVideo)
+                                    item.isExplicit?.let { put("isExplicit", it) }
+                                },
+                            )
+                        }
                     },
                 )
-            }
-            put(
-                "queue",
-                buildJsonArray {
-                    queueSlice.forEachIndexed { offset, item ->
-                        val absIndex = start + offset
-                        add(
-                            buildJsonObject {
-                                put("index", absIndex)
-                                put("videoId", item.videoId)
-                                put("title", item.title)
-                                put("artist", item.artist)
-                                item.albumName?.let { put("album", it) }
-                                item.thumbnailUrl?.let { put("thumbnailUrl", it) }
-                                item.durationText?.let { put("durationText", it) }
-                                put("tier", item.queueTier.name)
-                                put("isCurrent", absIndex == state.queueIndex)
-                                put("isVideo", item.isVideo)
-                                item.isExplicit?.let { put("isExplicit", it) }
-                            },
-                        )
-                    }
-                },
-            )
-        }.toString()
+            }.toString()
 
-        sender(jsonPayload)
+            sender(jsonPayload)
+        }
     }
 }

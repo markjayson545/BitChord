@@ -85,6 +85,10 @@ internal class TvConnectSession(
     private var lastSentAt = 0L
     private var lastQueueIds: List<String>? = null
     private var windowStart = 0
+    @Volatile private var queueDirty = true
+    private val audioManager: AudioManager? by lazy {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
 
     // ---- Speaker (TV driving a phone) ------------------------------------------
 
@@ -389,7 +393,16 @@ internal class TvConnectSession(
             reason: Int,
         ) = publishSoon()
 
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = publishSoon()
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            queueDirty = true
+            publishSoon()
+        }
+
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            queueDirty = true
+            publishSoon()
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) = publishSoon()
         override fun onPlaybackStateChanged(playbackState: Int) = publishSoon()
     }
@@ -409,9 +422,11 @@ internal class TvConnectSession(
         lastQueueIds = null
         withController { }
         publisher = scope.launch {
-            var tick = 0
             while (isActive) {
-                publish(force = false, queue = tick++ % 4 == 0)
+                val c = controller?.takeIf { it.isConnected }
+                if (c != null && c.playWhenReady) {
+                    publish(force = false, queue = queueDirty)
+                }
                 delay(PUBLISH_TICK_MS)
             }
         }
@@ -470,7 +485,15 @@ internal class TvConnectSession(
             }
         }
         val changed = previous == null ||
-            previous.copy(positionMs = 0, durationMs = 0) != state.copy(positionMs = 0, durationMs = 0) ||
+            previous.active != state.active ||
+            previous.playing != state.playing ||
+            previous.buffering != state.buffering ||
+            previous.ended != state.ended ||
+            previous.track != state.track ||
+            previous.volume != state.volume ||
+            previous.repeat != state.repeat ||
+            previous.shuffle != state.shuffle ||
+            previous.rate != state.rate ||
             kotlin.math.abs((expected ?: 0L) - state.positionMs) > DRIFT_MS ||
             previous.durationMs != state.durationMs ||
             now - lastSentAt > KEEPALIVE_MS
@@ -481,6 +504,7 @@ internal class TvConnectSession(
         }
 
         if (!queue && !force) return
+        queueDirty = false
         val count = c.mediaItemCount
         val current = c.currentMediaItemIndex
         if (count == 0 || current < 0 || remote) {
@@ -504,13 +528,13 @@ internal class TvConnectSession(
     }
 
     private fun localVolume(): Float {
-        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 1f
+        val audio = audioManager ?: return 1f
         val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         return audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max
     }
 
     private fun setLocalVolume(fraction: Float) {
-        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val audio = audioManager ?: return
         val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         audio.setStreamVolume(
             AudioManager.STREAM_MUSIC,
@@ -524,7 +548,7 @@ internal class TvConnectSession(
     }
 
     companion object {
-        private const val PUBLISH_TICK_MS = 250L
+        private const val PUBLISH_TICK_MS = 1_000L
         private const val DRIFT_MS = 250L
         private const val KEEPALIVE_MS = 15_000L
         internal const val STALE_LOAD_WINDOW_MS = 2_000L

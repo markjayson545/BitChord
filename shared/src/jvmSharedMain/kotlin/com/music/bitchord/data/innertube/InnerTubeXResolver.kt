@@ -86,13 +86,16 @@ object InnerTubeXResolver {
      *   WebView one. Null where there is none, which leaves the clients that
      *   need a PoToken out of the catalog.
      */
+    @Volatile
+    var warmDelayMs: Long = DEFAULT_WARM_DELAY_MS
+
     fun init(filesDir: File, store: ConfigStore, poTokenProvider: TokenProvider?) {
         prefs = store
         poTokens = poTokenProvider
         playerDir = File(filesDir, "innertubex_players").apply { mkdirs() }
         scope.launch {
             cipherService.setPreprocessedPlayerCache(::readPlayer, ::writePlayer)
-            warm(WARM_DELAY_MS)
+            warm(warmDelayMs)
         }
     }
 
@@ -554,6 +557,6 @@ object InnerTubeXResolver {
     private const val SIGNED_IN_PAUSE_MS = 30 * 60 * 1000L
     private const val MAX_REMEMBERED = 64
     /** Off the cold-start path; the first tap on a track is rarely sooner. */
-    private const val WARM_DELAY_MS = 2_000L
+    private const val DEFAULT_WARM_DELAY_MS = 2_000L
     private const val KEPT_PLAYERS = 3
 }

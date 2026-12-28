@@ -155,6 +155,7 @@ export class TvHub {
       vocalLevel: 0.2,
       allowPlayNext: true,
       playNextLimit: 1,
+      preferMusicOnly: true,
       guestCount: 0,
       nowPlaying: lastQueue?.nowPlaying ?? null,
       queue: lastQueue?.queue ?? [],
@@ -272,6 +273,11 @@ export class TvHub {
     }
   }
 
+  /** Cheap accessor for hot request paths that only need the music-only flag. */
+  getPreferMusicOnly(): boolean {
+    return this.state.connected ? this.state.preferMusicOnly : true;
+  }
+
   getState(): TvStateSnapshot {
     this.prunePlayNext();
     const elapsed =
@@ -308,6 +314,7 @@ export class TvHub {
     return {
       ...this.state,
       playNextLimit: limit,
+      preferMusicOnly: this.state.connected ? this.state.preferMusicOnly : true,
       lanUrl: this.effectiveLanUrl,
       positionMs: extrapolatedPos,
       updatedAtMs: Date.now(),
@@ -361,6 +368,7 @@ export class TvHub {
           this.state.deviceName = sanitizeDeviceName(data.deviceName);
           this.state.allowPlayNext = data.allowPlayNext;
           this.state.playNextLimit = data.playNextLimit;
+          this.state.preferMusicOnly = data.preferMusicOnly;
           this.state.karaokeAvailable = data.karaokeAvailable;
           this.state.karaokeActive = data.karaokeActive;
           this.state.karaokeStatus = data.karaokeStatus;
@@ -384,6 +392,7 @@ export class TvHub {
           this.state.vocalLevel = data.vocalLevel;
           this.state.allowPlayNext = data.allowPlayNext;
           this.state.playNextLimit = data.playNextLimit;
+          this.state.preferMusicOnly = data.preferMusicOnly;
           this.state.nowPlaying = data.nowPlaying;
           this.state.currentIndex = data.currentIndex;
           this.state.queue = data.queue;
@@ -443,6 +452,7 @@ export class TvHub {
         this.tvSocket = null;
         this.state.connected = false;
         this.state.playing = false;
+        this.state.preferMusicOnly = true;
         this.state.updatedAtMs = Date.now();
         // Keep DB ownership and Play Next trackers intact across TV reconnects!
         for (const [id, pending] of this.pendingAcks) {
@@ -711,7 +721,20 @@ export class TvHub {
     }
   }
 
+  private broadcastTimer: NodeJS.Timeout | null = null;
+
   private broadcastState(): void {
+    // Coalesce bursts (TV player events + drift ticks) into one trailing
+    // broadcast instead of serializing and fanning out on every message.
+    if (this.broadcastTimer) return;
+    this.broadcastTimer = setTimeout(() => {
+      this.broadcastTimer = null;
+      this.flushBroadcastState();
+    }, 150);
+    this.broadcastTimer.unref?.();
+  }
+
+  private flushBroadcastState(): void {
     const payload = JSON.stringify({ type: 'guest_state', state: this.getState() });
     for (const ws of this.guestSockets) {
       if (ws.readyState === 1) {

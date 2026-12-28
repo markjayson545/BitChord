@@ -6,7 +6,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
 
 /** What Now Playing draws behind the song. */
 enum class TvPlayerStyle(val label: String) {
@@ -132,6 +134,12 @@ object TvSettings {
     fun setTvVideoAuto1080p(enabled: Boolean) {
         tvVideoAuto1080p.value = enabled
         save { putBoolean(KEY_TV_VIDEO_AUTO_1080P, enabled) }
+        // The setting is a ceiling on Auto, within the hardware tier: turning
+        // it off caps Auto at 720p even on a 1080p-capable box, and on a weak
+        // box the tier cap (480p/720p) always wins either way. Takes effect
+        // on the next picture load; the playing one keeps its stream.
+        val profile = com.music.bitchord.ui.tv.TvVideoProfile.cached ?: return
+        com.music.bitchord.data.TvStartup.applyVideoProfile(profile, enabled, lowRam = profile.tier == com.music.bitchord.ui.tv.TvVideoTier.LOW)
     }
 
     fun setSpatialAudioEnabled(enabled: Boolean) {
@@ -236,6 +244,14 @@ object TvSettings {
         }
         TvPinThrottle.reset(profileId)
     }
+
+    /** Runs the 120k-iteration PBKDF2 hashing off the main thread. */
+    suspend fun setProfilePinAsync(profileId: String, pin: String?) =
+        withContext(Dispatchers.Default) { setProfilePin(profileId, pin) }
+
+    /** Verifies the entered PIN off the main thread so TV UI never freezes during PBKDF2. */
+    suspend fun verifyProfilePinAsync(profileId: String, pin: String): Boolean =
+        withContext(Dispatchers.Default) { verifyProfilePin(profileId, pin) }
 
     /**
      * Verifies the entered PIN against the profile's stored salted hash in constant time.

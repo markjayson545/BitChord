@@ -124,6 +124,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // PlaybackService shares this process, so seeding the cookie here means
         // stream resolution is authenticated from the first play onwards.
         authStore = AuthStore(this)
+        authStoreReady = true
         com.music.bitchord.data.discord.SuperProperties.init(this)
         // Store applicationContext so lazy CanvasCache access can initialize on demand
         // without blocking cold start.
@@ -163,37 +164,46 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             // first would restore it into the value about to be wiped.
             restoredSession.profiles.firstOrNull { it.profileId == restoredSession.activeProfileId }
                 ?.let { Innertube.selectChannel(it.pageId, it.dataSyncId, it.authUser) }
-            CoroutineScope(Dispatchers.IO).launch { Innertube.ensureSessionScope() }
+            CoroutineScope(Dispatchers.IO).launch {
+                if (isTv) kotlinx.coroutines.delay(1_200L)
+                Innertube.ensureSessionScope()
+            }
         }
         AppSettings.init(this, authStore)
-        // The durable scrobble queue: it has to be open before the first listen
-        // can be accepted, and delivery starts from the flush below.
-        ScrobbleRetry.install(this)
         // After AppSettings: fetches Automix's models as soon as Automix is on,
         // rather than waiting for the first song it would mix.
         com.music.bitchord.playback.karaoke.KaraokeDevice.install(this)
         if (!isTv || AppSettings.smartFadeEnabled.value || AppSettings.karaokeFeature.value) {
             com.music.bitchord.playback.smart.AutomixModels.install(this)
         }
-        // Restores the addon token, so the first search after a process restart
-        // doesn't have to attest the device again.
-        com.music.bitchord.data.sources.addon.AddonAuth.init(this)
         // Before anything resolves a track: an addon with `checkValidLossless`
         // is gated on this, and the gate reads "no" until it has looked.
         com.music.bitchord.playback.audio.LosslessOutput.init(this)
-        // Restores a party this device is still a member of, so a process death
-        // mid-session is something the rest of the party never sees. The socket
-        // and the clock offset are not restored — both are re-established on
-        // the next connect, which is the only way to be sure they are current.
-        ListenTogether.init(this)
         SearchHistory.init(this)
         LastPlayed.init(this)
         BoundedContextPersistence.init(this)
+        // Manual video/audio choices and manually kept videos, restored before
+        // the queue snapshot below is turned back into items: a restored row
+        // must not be re-judged as if the listener's switch never happened.
+        com.music.bitchord.playback.VersionChoiceStore.init(this)
+        com.music.bitchord.playback.MusicOnlyPlayback.init(this)
         com.music.bitchord.playback.PartyPersonalQueueStash.init(this)
         // Which tracks the listener has reverted to YouTube's own upload. Read
         // by [Song.toMediaItem], so it has to be open before the restart
         // snapshot below is turned back into queue items.
         OriginalVersion.init(this)
+        // Non-critical stores initialized off the main thread so cold start
+        // reaches the first UI frame without waiting on disk/JSON/prefs I/O.
+        CoroutineScope(Dispatchers.IO).launch {
+            ScrobbleRetry.install(this@BitChordApplication)
+            com.music.bitchord.data.sources.addon.AddonAuth.init(this@BitChordApplication)
+            ListenTogether.init(this@BitChordApplication)
+            ArtistFacts.init(this@BitChordApplication)
+            SpotifyToken.init(this@BitChordApplication)
+            initLastfm()
+            if (isTv) kotlinx.coroutines.delay(4_000L)
+            ScrobbleRetry.flushAsync()
+        }
         // What's already saved to Downloads, followed by reclaiming orphaned
         // packages and artwork. Decoded off the main thread so cold start never
         // blocks on JSON parsing or directory cleanup; reclamation runs directly
@@ -207,16 +217,9 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
         // PlaybackService because the Replay page reads it from the UI side and
         // both live in this process — one owner, one directory.
         ListeningStats.init(this)
-        // After AppSettings, whose switch decides whether half of it runs.
-        ArtistFacts.init(this)
         // One cache directory can only be opened once per process, and
         // PlaybackService shares this one — so it's opened here, not there.
         AudioCache.init(this)
-        // The offscreen WebView that mints a Spotify access token from the
-        // listener's own session cookie needs a Context, and nothing in the
-        // suspend call chain that reaches it (a track's canvas lookup) has
-        // one to hand — see SpotifyToken's doc for why.
-        SpotifyToken.init(this)
         // A sideloaded update is just a new APK over the old one, so app data —
         // including whatever the old build left in the image cache — survives
         // it untouched. Wipe that on the first launch of a higher versionCode so
@@ -241,14 +244,8 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             // account and the schedule this loads.
             com.music.bitchord.data.backup.DriveBackup.init(this)
         }
-        // Initialize LastFM with saved settings if available
-        initLastfm()
         // The public "apps open right now" count; see Presence.
         com.music.bitchord.data.presence.AndroidPresence.install(this)
-        // Listens queued before the app was killed go out now rather than
-        // waiting for the next play to trigger a flush. Off the joined thread:
-        // a service that is slow to answer must not delay the first frame.
-        ScrobbleRetry.flushAsync()
     }
 
     /**
@@ -260,12 +257,20 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
      * identifying agent. Anything else falls through to Coil's own fetchers.
      */
     private val coilHttpClient: OkHttpClient by lazy {
+        val isTv = isTvDevice()
+        val isLowRam = isLowRamDevice()
+        val dispatcher = okhttp3.Dispatcher().apply {
+            if (isTv || isLowRam) {
+                maxRequests = if (isLowRam) 12 else 24
+                maxRequestsPerHost = if (isLowRam) 4 else 6
+            }
+        }
         // Artwork follows the same proxy route as the music it illustrates.
         // The transport client, since WebDAV covers carry their credential
         // per request (WebDavCoilAuth); and a dispatcher of its own, as
         // before, so a screen of artwork never queues audio requests.
         Http.transportClient.newBuilder()
-            .dispatcher(okhttp3.Dispatcher())
+            .dispatcher(dispatcher)
             .addInterceptor { chain ->
                 chain.proceed(
                     chain.request().newBuilder()
@@ -338,6 +343,12 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             // it scrolls; a short fade reads as them developing. Disabled on
             // low-RAM devices to avoid extra blend passes.
             .let { if (isLowRam) it.crossfade(false) else it.crossfade(200) }
+            .apply {
+                if (isTv || isLowRam) {
+                    fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(if (isLowRam) 4 else 8))
+                    decoderCoroutineContext(Dispatchers.IO.limitedParallelism(if (isLowRam) 2 else 4))
+                }
+            }
             .allowHardware(!emulatedGpu)
             .build()
     }
@@ -349,8 +360,19 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             packageManager.hasSystemFeature("android.hardware.type.television")
     }
 
-    private fun isLowRamDevice(): Boolean =
-        getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
+    @Volatile private var cachedLowRam: Boolean? = null
+
+    private fun isLowRamDevice(): Boolean {
+        cachedLowRam?.let { return it }
+        val am = getSystemService(ActivityManager::class.java) ?: return false
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val totalMb = memInfo.totalMem / (1024L * 1024L)
+        val cores = Runtime.getRuntime().availableProcessors()
+        val lowRam = am.isLowRamDevice || totalMb <= 2600L || (cores <= 4 && totalMb <= 3200L)
+        cachedLowRam = lowRam
+        return lowRam
+    }
 
     /**
      * Whether graphics here go through an emulator's GL translator rather than
@@ -389,6 +411,8 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
     }
 
     companion object {
+        @Volatile var authStoreReady: Boolean = false
+            private set
         lateinit var authStore: AuthStore
             private set
 

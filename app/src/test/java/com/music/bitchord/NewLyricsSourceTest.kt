@@ -74,6 +74,24 @@ class NewLyricsSourceTest {
     }
 
     @Test
+    fun `binilyrics best prefers a hit with a lyricsUrl`() {
+        val noUrl = BiniLyrics.Hit(
+            trackName = "Bad Blood (Taylor's Version)",
+            artistName = "Taylor Swift",
+            duration = 211,
+            isrc = "USUG12306000",
+            timingType = "none",
+            lyricsUrl = null,
+        )
+        val withUrl = noUrl.copy(
+            isrc = "USUG12306001",
+            timingType = "word",
+            lyricsUrl = "https://lrc.red/s/USUG12306001.ttml",
+        )
+        assertEquals("USUG12306001", BiniLyrics.best(listOf(noUrl, withUrl), "Bad Blood (Taylor's Version)", "Taylor Swift", 211_000)?.isrc)
+    }
+
+    @Test
     fun `a binilyrics response with no results is not a match`() {
         val response = lyricsJson.decodeFromString<BiniLyrics.Response>("""{"total":0}""")
         assertNull(response.results?.firstOrNull())

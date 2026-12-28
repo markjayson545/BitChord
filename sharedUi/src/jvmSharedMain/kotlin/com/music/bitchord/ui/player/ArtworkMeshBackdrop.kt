@@ -19,21 +19,26 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.conflate
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.LocalPlatformContext
@@ -62,8 +67,11 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.random.Random
 
 /**
@@ -431,8 +439,23 @@ fun ArtworkMeshBackdrop(
     seam: () -> Dp = { 0.dp },
     /** What the surface is before any artwork has been read. */
     fallback: Color = FallbackBackdrop,
+    /** Slowly counter-rotates and drifts two layers of the pre-blurred mesh (Apple Music style). */
+    moving: Boolean = false,
+    /** Temporarily pauses [moving] motion without discarding the phase. */
+    paused: Boolean = false,
+    /** Target frame rate cap for [moving] motion (e.g. 24 on low-RAM TVs). */
+    targetFps: Int = 60,
 ) {
-    ArtworkMeshBackdrop(mesh, modifier, seam, fallback, mix = null)
+    ArtworkMeshBackdrop(
+        mesh = mesh,
+        modifier = modifier,
+        seam = seam,
+        fallback = fallback,
+        mix = null,
+        moving = moving,
+        paused = paused,
+        targetFps = targetFps,
+    )
 }
 
 @Composable
@@ -446,9 +469,34 @@ internal fun ArtworkMeshBackdrop(
      * them, so the backdrop keeps up with the clip rather than trailing it.
      */
     live: Boolean = false,
+    moving: Boolean = false,
+    paused: Boolean = false,
+    targetFps: Int = 60,
 ) {
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
     val following by rememberUpdatedState(live)
+    // Read only inside Canvas draw scope so motion causes zero recompositions.
+    val motionPhase = remember { mutableFloatStateOf(0f) }
+    val animateMotion = moving && !paused && !reduceAnimation
+    LaunchedEffect(animateMotion, targetFps) {
+        if (!animateMotion) return@LaunchedEffect
+        val minFrameNanos = if (targetFps in 1 until 60) 1_000_000_000L / targetFps else 0L
+        var lastNanos = 0L
+        while (true) {
+            withFrameNanos { now ->
+                if (lastNanos == 0L) {
+                    lastNanos = now
+                    return@withFrameNanos
+                }
+                val delta = now - lastNanos
+                if (delta >= minFrameNanos) {
+                    // Advance in radians-per-second (~1 full unit per second).
+                    motionPhase.floatValue += (delta / 1_000_000_000f).coerceAtMost(0.25f)
+                    lastNanos = now
+                }
+            }
+        }
+    }
 
     // The mesh on screen, and the one fading in over it. Two states rather than
     // one animated value because what crossfades here is a pair of bitmaps, not
@@ -520,15 +568,17 @@ internal fun ArtworkMeshBackdrop(
     Canvas(
         modifier = modifier
             .fillMaxSize()
+            .clipToBounds()
             // A flat opaque floor: the player is a sheet with the app's own pages
             // behind it, and every pixel here has to be opaque.
             .background(fallback),
     ) {
         val seamY = seam().toPx().coerceIn(0f, size.height)
+        val phase = if (moving) motionPhase.floatValue else 0f
         if (outgoing != null && mix != null) {
-            outgoing.base?.let { drawMesh(it, seamY, alpha = outgoing.baseAlpha) }
-            outgoing.overlay?.let { drawMesh(it, seamY, alpha = outgoing.alpha) }
-            mix.prepared?.mesh?.let { drawMesh(it, seamY, alpha = mix.ease()) }
+            outgoing.base?.let { drawMesh(it, seamY, alpha = outgoing.baseAlpha, moving = moving, phase = phase) }
+            outgoing.overlay?.let { drawMesh(it, seamY, alpha = outgoing.alpha, moving = moving, phase = phase) }
+            mix.prepared?.mesh?.let { drawMesh(it, seamY, alpha = mix.ease(), moving = moving, phase = phase) }
         } else {
             drawn.wasDrawn = true
             // Paint the selected mesh (or the regular fallback) even before the effect settles.
@@ -536,24 +586,22 @@ internal fun ArtworkMeshBackdrop(
             drawn.baseAlpha = if (!immediate && fadingToFallback) 1f - fade.value else 1f
             drawn.overlay = incoming.takeUnless { immediate }
             drawn.alpha = fade.value
-            drawn.base?.let { drawMesh(it, seamY, alpha = drawn.baseAlpha) }
-            drawn.overlay?.let { drawMesh(it, seamY, alpha = drawn.alpha) }
+            drawn.base?.let { drawMesh(it, seamY, alpha = drawn.baseAlpha, moving = moving, phase = phase) }
+            drawn.overlay?.let { drawMesh(it, seamY, alpha = drawn.alpha, moving = moving, phase = phase) }
         }
 
         // Enough of a scrim to keep white text off a bright sleeve, and no
-        // more. The old backdrop needed a heavier one because it lightened
-        // every colour it drew to a fixed band; these are the sleeve's own,
-        // and a sleeve that ends dark should leave a dark screen.
-        drawRect(
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    Color.Black.copy(alpha = 0.06f),
-                    Color.Black.copy(alpha = 0.30f),
-                ),
-            ),
-        )
+        // more. Cached top-level so zero Brush allocations happen per frame.
+        drawRect(brush = MeshBackdropScrim)
     }
 }
+
+private val MeshBackdropScrim = Brush.verticalGradient(
+    colors = listOf(
+        Color.Black.copy(alpha = 0.06f),
+        Color.Black.copy(alpha = 0.30f),
+    ),
+)
 
 /** [from] with [to] laid over it at [amount], as the backdrop draws the two: one mesh of what is on screen. */
 private fun blendedMesh(from: ArtworkMesh, to: ArtworkMesh, amount: Float): ArtworkMesh {
@@ -591,10 +639,71 @@ private data class DrawnMesh(
  * first row held from there up. Two draws of one small texture, both stretched
  * by the sampler.
  */
-private fun DrawScope.drawMesh(mesh: ArtworkMesh, seamY: Float, alpha: Float) {
+private fun DrawScope.drawMesh(
+    mesh: ArtworkMesh,
+    seamY: Float,
+    alpha: Float,
+    moving: Boolean = false,
+    phase: Float = 0f,
+) {
     if (alpha <= 0.001f) return
     val image = mesh.image
     val width = size.width.roundToInt()
+
+    if (moving) {
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.5f
+        // Draw into a centered square larger than the viewport diagonal plus max drift
+        // so rotating layers never expose straight edges on widescreen TVs.
+        val diag = hypot(size.width, size.height)
+        val dstSide = (diag * 1.38f).roundToInt().coerceAtLeast(1)
+        val dstSize = IntSize(dstSide, dstSide)
+        val dstOffset = IntOffset(
+            (cx - dstSide * 0.5f).roundToInt(),
+            (cy - dstSide * 0.5f).roundToInt(),
+        )
+        // Layer 1: slow clockwise rotation (~32s/rev) + gentle breathing/orbital drift.
+        val scale1 = 1.06f + 0.05f * sin(phase * 0.7f)
+        val rot1 = (phase * 11.25f) % 360f
+        val dx1 = diag * 0.042f * sin(phase * 0.29f)
+        val dy1 = diag * 0.042f * cos(phase * 0.23f)
+        withTransform({
+            translate(left = dx1, top = dy1)
+            rotate(degrees = rot1, pivot = Offset(cx, cy))
+            scale(scaleX = scale1, scaleY = scale1, pivot = Offset(cx, cy))
+        }) {
+            drawImage(
+                image = image,
+                srcOffset = IntOffset.Zero,
+                srcSize = IntSize(image.width, image.height),
+                dstOffset = dstOffset,
+                dstSize = dstSize,
+                alpha = alpha,
+                filterQuality = FilterQuality.Low,
+            )
+        }
+        // Layer 2: slower counter-clockwise rotation (~47s/rev), opposite drift for Apple Music depth.
+        val scale2 = 1.14f + 0.05f * cos(phase * 0.53f)
+        val rot2 = (-phase * 7.66f) % 360f
+        val dx2 = -diag * 0.038f * cos(phase * 0.19f)
+        val dy2 = -diag * 0.038f * sin(phase * 0.31f)
+        withTransform({
+            translate(left = dx2, top = dy2)
+            rotate(degrees = rot2, pivot = Offset(cx, cy))
+            scale(scaleX = scale2, scaleY = scale2, pivot = Offset(cx, cy))
+        }) {
+            drawImage(
+                image = image,
+                srcOffset = IntOffset.Zero,
+                srcSize = IntSize(image.width, image.height),
+                dstOffset = dstOffset,
+                dstSize = dstSize,
+                alpha = alpha * 0.55f,
+                filterQuality = FilterQuality.Low,
+            )
+        }
+        return
+    }
 
     // Above the seam: the sleeve's bottom edge, held. Skipped when the seam is
     // at the very top, where there is no such stretch to fill.

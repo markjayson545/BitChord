@@ -285,7 +285,7 @@ private fun TvProfileSwitcher(
             errorMessage = unlockError,
             throttleKey = unlockPair.second.profileId,
             onPinEntered = { entered ->
-                val correct = TvSettings.verifyProfilePin(unlockPair.second.profileId, entered)
+                val correct = TvSettings.verifyProfilePinAsync(unlockPair.second.profileId, entered)
                 if (correct) {
                     unlockError = null
                     val (account, profile) = unlockPair
@@ -311,7 +311,7 @@ private fun TvProfileSwitcher(
             errorMessage = unlockSettingsError,
             throttleKey = unlockSettingsPair.second.profileId,
             onPinEntered = { entered ->
-                val correct = TvSettings.verifyProfilePin(unlockSettingsPair.second.profileId, entered)
+                val correct = TvSettings.verifyProfilePinAsync(unlockSettingsPair.second.profileId, entered)
                 if (correct) {
                     unlockSettingsError = null
                     val (account, profile) = unlockSettingsPair
@@ -609,7 +609,7 @@ private fun TvAccountSettingsDialog(
                 errorMessage = pinError,
                 onPinEntered = { entered ->
                     if (entered == tempPin) {
-                        TvSettings.setProfilePin(profile.profileId, entered)
+                        TvSettings.setProfilePinAsync(profile.profileId, entered)
                         isLocked = true
                         pinMode = null
                         pinError = null
@@ -630,9 +630,9 @@ private fun TvAccountSettingsDialog(
                 errorMessage = pinError,
                 throttleKey = profile.profileId,
                 onPinEntered = { entered ->
-                    val correct = TvSettings.verifyProfilePin(profile.profileId, entered)
+                    val correct = TvSettings.verifyProfilePinAsync(profile.profileId, entered)
                     if (correct) {
-                        TvSettings.setProfilePin(profile.profileId, null)
+                        TvSettings.setProfilePinAsync(profile.profileId, null)
                         isLocked = false
                         pinMode = null
                         pinError = null
@@ -651,7 +651,7 @@ private fun TvAccountSettingsDialog(
                 errorMessage = pinError,
                 throttleKey = profile.profileId,
                 onPinEntered = { entered ->
-                    val correct = TvSettings.verifyProfilePin(profile.profileId, entered)
+                    val correct = TvSettings.verifyProfilePinAsync(profile.profileId, entered)
                     if (correct) {
                         TvSettings.wipeAllPins()
                         pinMode = null
@@ -735,20 +735,23 @@ private fun TvPinDialog(
     message: String,
     errorMessage: String? = null,
     throttleKey: String? = null,
-    onPinEntered: (String) -> Boolean,
+    onPinEntered: suspend (String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var pin by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf(errorMessage) }
     var throttleText by remember { mutableStateOf<String?>(null) }
     var cooldownTrigger by remember { mutableLongStateOf(0L) }
     var isInputBlocked by remember { mutableStateOf(false) }
+    var verifying by remember { mutableStateOf(false) }
+    val lockedOut = isInputBlocked || verifying
 
     val cancelFocusRequester = remember { FocusRequester() }
     val firstKeyFocusRequester = remember { FocusRequester() }
 
     val keypadAlpha by animateFloatAsState(
-        targetValue = if (isInputBlocked) 0.35f else 1f,
+        targetValue = if (lockedOut) 0.35f else 1f,
         animationSpec = tween(250),
         label = "keypadAlpha",
     )
@@ -786,24 +789,31 @@ private fun TvPinDialog(
     }
 
     val submitPin: (String) -> Unit = { candidate ->
-        if (!isInputBlocked && candidate.length == 4) {
-            val success = onPinEntered(candidate)
-            if (!success) {
-                pin = ""
-                val delayMs = throttleKey?.let { TvPinThrottle.recordFailure(it) } ?: 0L
-                localError = errorMessage ?: "Incorrect PIN"
-                if (delayMs > 0L) {
-                    val sec = ceil(delayMs / 1000.0).toInt()
-                    val timeStr = TvPinThrottle.formatDuration(sec)
-                    throttleText = "Try again in $timeStr"
-                    isInputBlocked = true
-                    cooldownTrigger = System.currentTimeMillis()
-                } else {
-                    throttleText = null
-                    isInputBlocked = false
+        if (!isInputBlocked && !verifying && candidate.length == 4) {
+            verifying = true
+            scope.launch {
+                try {
+                    val success = onPinEntered(candidate)
+                    if (!success) {
+                        pin = ""
+                        val delayMs = throttleKey?.let { TvPinThrottle.recordFailure(it) } ?: 0L
+                        localError = errorMessage ?: "Incorrect PIN"
+                        if (delayMs > 0L) {
+                            val sec = ceil(delayMs / 1000.0).toInt()
+                            val timeStr = TvPinThrottle.formatDuration(sec)
+                            throttleText = "Try again in $timeStr"
+                            isInputBlocked = true
+                            cooldownTrigger = System.currentTimeMillis()
+                        } else {
+                            throttleText = null
+                            isInputBlocked = false
+                        }
+                    } else {
+                        throttleKey?.let { TvPinThrottle.recordSuccess(it) }
+                    }
+                } finally {
+                    verifying = false
                 }
-            } else {
-                throttleKey?.let { TvPinThrottle.recordSuccess(it) }
             }
         }
     }
@@ -1583,8 +1593,8 @@ fun TvConnectSettingsDialog(onDismiss: () -> Unit) {
         return
     }
 
-    val pairedDevices = devices.filter { it.paired }
-    val foundDevices = devices.filter { !it.paired }
+    val pairedDevices = remember(devices) { devices.filter { it.paired } }
+    val foundDevices = remember(devices) { devices.filter { !it.paired } }
 
     TvDialog(
         title = "BitChord Connect",
@@ -1753,9 +1763,9 @@ fun TvConnectDevicesDialog(
         LanConnect.rescan()
     }
 
-    val ready = devices.filter { it.paired && it.connected }
-    val found = devices.filter { !it.paired }
-    val away = devices.filter { it.paired && !it.connected }
+    val ready = remember(devices) { devices.filter { it.paired && it.connected } }
+    val found = remember(devices) { devices.filter { !it.paired } }
+    val away = remember(devices) { devices.filter { it.paired && !it.connected } }
 
     TvDialog(
         title = "Devices",
@@ -2082,7 +2092,6 @@ fun TvGuestWebSettingsDialog(onDismiss: () -> Unit) {
                     value = if (allowPlayNext) "On" else "Off",
                     onClick = {
                         com.music.bitchord.data.settings.TvSettings.setGuestAllowPlayNext(!allowPlayNext)
-                        com.music.bitchord.ui.tv.guest.TvGuestBridge.pushSettingsUpdate()
                     },
                 )
             }

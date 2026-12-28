@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { RefreshCw, Sparkles } from 'lucide-react';
 import { fetchBrowse } from '../api';
@@ -46,6 +46,7 @@ export function DiscoverTab({
 }: DiscoverTabProps) {
   const [browseStack, setBrowseStack] = useState<BrowseResponse[]>([]);
   const [browseLoading, setBrowseLoading] = useState(false);
+  const browseAbortRef = useRef<AbortController | null>(null);
 
   const openBrowse = async (
     browseId: string,
@@ -60,10 +61,14 @@ export function DiscoverTab({
       subtitle: '',
       tracks: [],
     };
+    browseAbortRef.current?.abort();
+    const controller = new AbortController();
+    browseAbortRef.current = controller;
     setBrowseStack((prev) => [...prev, placeholder]);
     setBrowseLoading(true);
     try {
-      const page = await fetchBrowse(browseId, params);
+      const page = await fetchBrowse(browseId, params, controller.signal);
+      if (browseAbortRef.current !== controller) return;
       setBrowseStack((prev) => {
         if (prev.length === 0) return prev;
         const copy = [...prev];
@@ -71,9 +76,11 @@ export function DiscoverTab({
         return copy;
       });
     } catch {
-      setBrowseStack((prev) => prev.slice(0, -1));
+      if (browseAbortRef.current === controller) {
+        setBrowseStack((prev) => prev.slice(0, -1));
+      }
     } finally {
-      setBrowseLoading(false);
+      if (browseAbortRef.current === controller) setBrowseLoading(false);
     }
   };
 
@@ -96,7 +103,12 @@ export function DiscoverTab({
         getTrackLimits={getTrackLimits}
         busyMap={busyMap}
         doneMap={doneMap}
-        onBack={() => setBrowseStack((prev) => prev.slice(0, -1))}
+        onBack={() => {
+          browseAbortRef.current?.abort();
+          browseAbortRef.current = null;
+          setBrowseLoading(false);
+          setBrowseStack((prev) => prev.slice(0, -1));
+        }}
         onOpenBrowse={openBrowse}
         onPreview={onPreview}
         onAdd={onAdd}

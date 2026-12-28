@@ -8,6 +8,8 @@ import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.Song
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -38,7 +40,9 @@ object TvAuthServer {
 
     private var serverSocket: ServerSocket? = null
     private val isRunning = AtomicBoolean(false)
-    private val scope = CoroutineScope(Dispatchers.IO)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val serverDispatcher = Dispatchers.IO.limitedParallelism(4)
+    private val scope = CoroutineScope(SupervisorJob() + serverDispatcher)
 
     // Remote callbacks
     var statusProvider: (() -> TvRemoteStatus)? = null
@@ -91,16 +95,17 @@ object TvAuthServer {
             isRunning.set(true)
             val port = socket.localPort
 
-            Thread {
+            scope.launch {
                 while (isRunning.get() && !socket.isClosed) {
                     try {
                         val client = socket.accept()
-                        handleClient(client, onCookieReceived)
+                        client.soTimeout = 5_000
+                        scope.launch { handleClient(client, onCookieReceived) }
                     } catch (e: Exception) {
                         if (!isRunning.get()) break
                     }
                 }
-            }.start()
+            }
 
             Pair(port, ip)
         } catch (e: Exception) {
@@ -117,145 +122,141 @@ object TvAuthServer {
         serverSocket = null
     }
 
-    private fun handleClient(client: Socket, onCookieReceived: ((String) -> Unit)?) {
-        Thread {
-            try {
-                val reader = BufferedReader(InputStreamReader(client.getInputStream()))
-                val writer = PrintWriter(client.getOutputStream(), true)
+    private suspend fun handleClient(client: Socket, onCookieReceived: ((String) -> Unit)?) {
+        try {
+            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            val writer = PrintWriter(client.getOutputStream(), true)
 
-                val requestLine = reader.readLine() ?: return@Thread
-                val parts = requestLine.split(" ")
-                val method = parts.getOrNull(0) ?: "GET"
-                val rawPath = parts.getOrNull(1) ?: "/"
-                val path = rawPath.substringBefore("?")
-                val query = if (rawPath.contains("?")) rawPath.substringAfter("?") else ""
+            val requestLine = reader.readLine() ?: return
+            val parts = requestLine.split(" ")
+            val method = parts.getOrNull(0) ?: "GET"
+            val rawPath = parts.getOrNull(1) ?: "/"
+            val path = rawPath.substringBefore("?")
+            val query = if (rawPath.contains("?")) rawPath.substringAfter("?") else ""
 
-                var contentLength = 0
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    if (line.isNullOrBlank()) break
-                    if (line!!.startsWith("Content-Length:", ignoreCase = true)) {
-                        contentLength = line!!.substringAfter(":").trim().toIntOrNull() ?: 0
-                    }
+            var contentLength = 0
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                if (line.isNullOrBlank()) break
+                if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                    contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
                 }
-
-                var requestBody = ""
-                if (contentLength > 0) {
-                    val bodyChars = CharArray(contentLength)
-                    var read = 0
-                    while (read < contentLength) {
-                        val count = reader.read(bodyChars, read, contentLength - read)
-                        if (count <= 0) break
-                        read += count
-                    }
-                    requestBody = String(bodyChars)
-                }
-
-                when {
-                    // 1. API: Get Current Status
-                    path == "/api/status" -> {
-                        val status = statusProvider?.invoke() ?: TvRemoteStatus(false, "No Song Playing", "BitChord TV", null, 0, 0)
-                        val json = JSONObject().apply {
-                            put("isPlaying", status.isPlaying)
-                            put("title", status.title)
-                            put("artist", status.artist)
-                            put("artworkUrl", status.artworkUrl ?: "")
-                            put("currentPositionMs", status.currentPositionMs)
-                            put("durationMs", status.durationMs)
-                        }
-                        sendJsonResponse(writer, json.toString())
-                    }
-
-                    // 2. API: Control Playback Actions
-                    path == "/api/action" -> {
-                        val action = if (method == "POST") {
-                            parseFormParam(requestBody, "action") ?: parseQueryParam(query, "action")
-                        } else {
-                            parseQueryParam(query, "action")
-                        }
-
-                        when (action) {
-                            "play", "pause", "play_pause" -> onPlayPauseAction?.invoke()
-                            "next" -> onNextAction?.invoke()
-                            "prev", "previous" -> onPreviousAction?.invoke()
-                            "seek" -> {
-                                val ms = (parseFormParam(requestBody, "ms") ?: parseQueryParam(query, "ms"))?.toLongOrNull() ?: 0L
-                                onSeekAction?.invoke(ms)
-                            }
-                            "key_up", "key_down", "key_left", "key_right", "key_select", "key_back" -> {
-                                onKeyAction?.invoke(action)
-                            }
-                        }
-                        sendJsonResponse(writer, """{"success":true}""")
-                    }
-
-                    // 3. API: Search Music from Phone
-                    path == "/api/search" -> {
-                        val q = parseQueryParam(query, "q") ?: ""
-                        if (q.isBlank()) {
-                            sendJsonResponse(writer, "[]")
-                        } else {
-                            scope.launch {
-                                val results = YtMusicRepository.search(q, SearchFilter.SONGS).getOrDefault(emptyList())
-                                val arr = JSONArray()
-                                results.take(15).forEach { item ->
-                                    val song = (item as? SearchResult.Track)?.song
-                                    if (song != null) {
-                                        val itemObj = JSONObject().apply {
-                                            put("videoId", song.videoId)
-                                            put("title", song.title)
-                                            put("subtitle", song.artist)
-                                            put("thumbnailUrl", song.thumbnailUrl ?: "")
-                                        }
-                                        arr.put(itemObj)
-                                    }
-                                }
-                                sendJsonResponse(writer, arr.toString())
-                            }
-                        }
-                    }
-
-                    // 4. API: Play Song from Phone Search
-                    path == "/api/play" -> {
-                        val videoId = parseFormParam(requestBody, "videoId") ?: parseQueryParam(query, "videoId")
-                        val title = parseFormParam(requestBody, "title") ?: parseQueryParam(query, "title") ?: "Track"
-                        val artist = parseFormParam(requestBody, "artist") ?: parseQueryParam(query, "artist") ?: ""
-                        val thumb = parseFormParam(requestBody, "thumbnailUrl") ?: parseQueryParam(query, "thumbnailUrl")
-
-                        if (!videoId.isNullOrBlank()) {
-                            val song = Song(videoId = videoId, title = title, artist = artist, thumbnailUrl = thumb)
-                            onPlaySongAction?.invoke(song)
-                        }
-                        sendJsonResponse(writer, """{"success":true}""")
-                    }
-
-                    // 5. Auth Cookie Submission
-                    path == "/submit" && method == "POST" -> {
-                        val cookieValue = parseCookieFromBody(requestBody)
-                        if (!cookieValue.isNullOrBlank()) {
-                            onCookieReceived?.invoke(cookieValue)
-                            sendHtmlResponse(writer, getSuccessHtml())
-                        } else {
-                            sendHtmlResponse(writer, getAuthHtml(error = "No cookie detected. Please follow the instructions."))
-                        }
-                    }
-
-                    // 6. Mobile Web Remote Control Page (/remote)
-                    path == "/remote" -> {
-                        sendHtmlResponse(writer, getRemoteControlHtml())
-                    }
-
-                    // 7. Default Landing & Auth Page (/)
-                    else -> {
-                        sendHtmlResponse(writer, getAuthHtml())
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Client error in TvAuthServer", e)
-            } finally {
-                try { client.close() } catch (_: Exception) {}
             }
-        }.start()
+
+            var requestBody = ""
+            if (contentLength > 0) {
+                val bodyChars = CharArray(contentLength)
+                var read = 0
+                while (read < contentLength) {
+                    val count = reader.read(bodyChars, read, contentLength - read)
+                    if (count <= 0) break
+                    read += count
+                }
+                requestBody = String(bodyChars)
+            }
+
+            when {
+                // 1. API: Get Current Status
+                path == "/api/status" -> {
+                    val status = statusProvider?.invoke() ?: TvRemoteStatus(false, "No Song Playing", "BitChord TV", null, 0, 0)
+                    val json = JSONObject().apply {
+                        put("isPlaying", status.isPlaying)
+                        put("title", status.title)
+                        put("artist", status.artist)
+                        put("artworkUrl", status.artworkUrl ?: "")
+                        put("currentPositionMs", status.currentPositionMs)
+                        put("durationMs", status.durationMs)
+                    }
+                    sendJsonResponse(writer, json.toString())
+                }
+
+                // 2. API: Control Playback Actions
+                path == "/api/action" -> {
+                    val action = if (method == "POST") {
+                        parseFormParam(requestBody, "action") ?: parseQueryParam(query, "action")
+                    } else {
+                        parseQueryParam(query, "action")
+                    }
+
+                    when (action) {
+                        "play", "pause", "play_pause" -> onPlayPauseAction?.invoke()
+                        "next" -> onNextAction?.invoke()
+                        "prev", "previous" -> onPreviousAction?.invoke()
+                        "seek" -> {
+                            val ms = (parseFormParam(requestBody, "ms") ?: parseQueryParam(query, "ms"))?.toLongOrNull() ?: 0L
+                            onSeekAction?.invoke(ms)
+                        }
+                        "key_up", "key_down", "key_left", "key_right", "key_select", "key_back" -> {
+                            onKeyAction?.invoke(action)
+                        }
+                    }
+                    sendJsonResponse(writer, """{"success":true}""")
+                }
+
+                // 3. API: Search Music from Phone (suspend inline before closing socket)
+                path == "/api/search" -> {
+                    val q = parseQueryParam(query, "q") ?: ""
+                    if (q.isBlank()) {
+                        sendJsonResponse(writer, "[]")
+                    } else {
+                        val results = YtMusicRepository.search(q, SearchFilter.SONGS).getOrDefault(emptyList())
+                        val arr = JSONArray()
+                        results.take(15).forEach { item ->
+                            val song = (item as? SearchResult.Track)?.song
+                            if (song != null) {
+                                val itemObj = JSONObject().apply {
+                                    put("videoId", song.videoId)
+                                    put("title", song.title)
+                                    put("subtitle", song.artist)
+                                    put("thumbnailUrl", song.thumbnailUrl ?: "")
+                                }
+                                arr.put(itemObj)
+                            }
+                        }
+                        sendJsonResponse(writer, arr.toString())
+                    }
+                }
+
+                // 4. API: Play Song from Phone Search
+                path == "/api/play" -> {
+                    val videoId = parseFormParam(requestBody, "videoId") ?: parseQueryParam(query, "videoId")
+                    val title = parseFormParam(requestBody, "title") ?: parseQueryParam(query, "title") ?: "Track"
+                    val artist = parseFormParam(requestBody, "artist") ?: parseQueryParam(query, "artist") ?: ""
+                    val thumb = parseFormParam(requestBody, "thumbnailUrl") ?: parseQueryParam(query, "thumbnailUrl")
+
+                    if (!videoId.isNullOrBlank()) {
+                        val song = Song(videoId = videoId, title = title, artist = artist, thumbnailUrl = thumb)
+                        onPlaySongAction?.invoke(song)
+                    }
+                    sendJsonResponse(writer, """{"success":true}""")
+                }
+
+                // 5. Auth Cookie Submission
+                path == "/submit" && method == "POST" -> {
+                    val cookieValue = parseCookieFromBody(requestBody)
+                    if (!cookieValue.isNullOrBlank()) {
+                        onCookieReceived?.invoke(cookieValue)
+                        sendHtmlResponse(writer, getSuccessHtml())
+                    } else {
+                        sendHtmlResponse(writer, getAuthHtml(error = "No cookie detected. Please follow the instructions."))
+                    }
+                }
+
+                // 6. Mobile Web Remote Control Page (/remote)
+                path == "/remote" -> {
+                    sendHtmlResponse(writer, getRemoteControlHtml())
+                }
+
+                // 7. Default Landing & Auth Page (/)
+                else -> {
+                    sendHtmlResponse(writer, getAuthHtml())
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Client error in TvAuthServer", e)
+        } finally {
+            try { client.close() } catch (_: Exception) {}
+        }
     }
 
     private fun sendJsonResponse(writer: PrintWriter, json: String) {

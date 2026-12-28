@@ -1,5 +1,6 @@
 import { motion } from 'framer-motion';
 import { Disc3, ListMusic, User } from 'lucide-react';
+import { sizedThumb } from '../thumb';
 import type { TrackLimitState } from '../playLimits';
 import type { MoodGenreItem, SearchEntityDto, TrackDto } from '../types';
 import { TrackRow } from './TrackRow';
@@ -39,11 +40,12 @@ export function SquareMediaCard({ item, onClick, fullWidth = false }: SquareMedi
       <div className="relative aspect-square w-full overflow-hidden rounded-[12px] bg-[#1c1c1e] shadow-lg ring-1 ring-white/10">
         {item.thumbnailUrl ? (
           <img
-            src={item.thumbnailUrl}
+            src={sizedThumb(item.thumbnailUrl, 288)}
             alt=""
             referrerPolicy="no-referrer"
             className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
             loading="lazy"
+            decoding="async"
           />
         ) : (
           <div className="flex h-full w-full items-center justify-center text-white/25">
@@ -86,11 +88,12 @@ export function CircleArtistCard({ item, onClick, fullWidth = false }: CircleArt
       <div className="aspect-square w-full overflow-hidden rounded-full bg-[#1c1c1e] shadow-lg ring-1 ring-white/12">
         {item.thumbnailUrl ? (
           <img
-            src={item.thumbnailUrl}
+            src={sizedThumb(item.thumbnailUrl, 224)}
             alt=""
             referrerPolicy="no-referrer"
             className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.04]"
             loading="lazy"
+            decoding="async"
           />
         ) : (
           <div className="flex h-full w-full items-center justify-center text-white/30">

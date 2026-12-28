@@ -1284,8 +1284,8 @@ private fun BitChordApp(
     val lyricsSourceOrder by AppSettings.lyricsSourceOrder.collectAsStateWithLifecycle()
     val prioritizeSyllableSync by AppSettings.prioritizeSyllableSync.collectAsStateWithLifecycle()
     LaunchedEffect(
-        player.song?.videoId, player.durationMs, syncedLyricsEnabled, lyricsSources,
-        lyricsSourceOrder, prioritizeSyllableSync,
+        player.song?.videoId, player.song?.isVideo, player.durationMs, syncedLyricsEnabled,
+        lyricsSources, lyricsSourceOrder, prioritizeSyllableSync,
     ) {
         player.song?.let {
             viewModel.loadLyrics(
@@ -1300,6 +1300,7 @@ private fun BitChordApp(
                 player.durationMs.takeIf { ms -> ms > 0L } ?: it.durationMillis(),
                 it.albumName,
                 it.localUri,
+                isVideo = it.isVideo,
             )
         }
     }

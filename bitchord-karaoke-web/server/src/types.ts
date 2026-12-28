@@ -147,6 +147,7 @@ export interface TvStateSnapshot {
   vocalLevel: number;
   allowPlayNext: boolean;
   playNextLimit: number;
+  preferMusicOnly: boolean;
   guestCount: number;
   nowPlaying: TrackDto | null;
   nowPlayingOwnerId?: string;
@@ -214,6 +215,7 @@ export const TvIncomingMessageSchema = z.discriminatedUnion('type', [
     deviceName: z.string().max(120).default('BitChord TV'),
     allowPlayNext: z.boolean().default(true),
     playNextLimit: z.number().int().min(1).max(5).default(1),
+    preferMusicOnly: z.boolean().default(false),
     karaokeAvailable: z.boolean().default(false),
     karaokeActive: z.boolean().default(false),
     karaokeStatus: z.enum(['off', 'preparing', 'singing', 'failed']).default('off'),
@@ -236,6 +238,7 @@ export const TvIncomingMessageSchema = z.discriminatedUnion('type', [
     vocalLevel: z.number().finite().min(0).max(1).default(0.2),
     allowPlayNext: z.boolean().default(true),
     playNextLimit: z.number().int().min(1).max(5).default(1),
+    preferMusicOnly: z.boolean().default(false),
     nowPlaying: TrackDtoSchema.nullable().default(null),
     currentIndex: z.number().int().default(-1),
     queue: z.array(QueueItemDtoSchema).max(200).default([]),

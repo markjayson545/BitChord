@@ -16,6 +16,8 @@ import android.content.res.Configuration
  */
 object DeviceType {
 
+    @Volatile private var cachedLowRam: Boolean? = null
+
     /**
      * Determines whether the current running environment is an Android TV / Google TV /
      * Fire OS TV device.
@@ -39,11 +41,19 @@ object DeviceType {
 
     /**
      * Returns true if the device is a memory-constrained (low-RAM) device.
-     * Used to throttle mesh gradient blur, video canvas playback, and cache sizes.
+     * Most 1.5–2 GB Android TV boxes report `ActivityManager.isLowRamDevice == false`,
+     * so we also classify by total RAM and core count and cache the result once.
      */
     fun isLowRam(context: Context): Boolean {
+        cachedLowRam?.let { return it }
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
-        return am.isLowRamDevice
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val totalMb = memInfo.totalMem / (1024L * 1024L)
+        val cores = Runtime.getRuntime().availableProcessors()
+        val lowRam = am.isLowRamDevice || totalMb <= 2600L || (cores <= 4 && totalMb <= 3200L)
+        cachedLowRam = lowRam
+        return lowRam
     }
 
     /**

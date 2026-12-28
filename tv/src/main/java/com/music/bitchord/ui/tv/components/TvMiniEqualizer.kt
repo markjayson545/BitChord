@@ -34,47 +34,23 @@ fun TvMiniEqualizer(
     barWidth: Dp = 2.dp,
     barSpacing: Dp = 2.dp,
 ) {
-    val animate = isPlaying && LocalTvScreenVisible.current && !LocalTvPerformance.current.reduceAnimation
+    val perf = LocalTvPerformance.current
+    val animate = isPlaying && LocalTvScreenVisible.current && !perf.reduceAnimation
 
-    val bar1: State<Float>
-    val bar2: State<Float>
-    val bar3: State<Float>
-    if (animate) {
+    // Single infinite transition driving all 3 bars via phase offsets.
+    val phase: State<Float>? = if (animate) {
         val transition = rememberInfiniteTransition(label = "miniEqTransition")
-
-        bar1 = transition.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 0.95f,
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * Math.PI).toFloat(),
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 420, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
             ),
-            label = "bar1",
-        )
-
-        bar2 = transition.animateFloat(
-            initialValue = 0.85f,
-            targetValue = 0.25f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 350, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "bar2",
-        )
-
-        bar3 = transition.animateFloat(
-            initialValue = 0.40f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 480, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "bar3",
+            label = "phase",
         )
     } else {
-        bar1 = rememberUpdatedState(if (isPlaying) 0.55f else 0.40f)
-        bar2 = rememberUpdatedState(if (isPlaying) 0.85f else 0.70f)
-        bar3 = rememberUpdatedState(if (isPlaying) 0.65f else 0.40f)
+        null
     }
 
     val totalWidth = barWidth * 3 + barSpacing * 2
@@ -85,7 +61,21 @@ fun TvMiniEqualizer(
         val mh = size.height
         val cornerRadius = CornerRadius(1.5.dp.toPx())
 
-        val h1 = mh * bar1.value
+        val b1: Float
+        val b2: Float
+        val b3: Float
+        if (phase != null) {
+            val p = phase.value
+            b1 = 0.65f + 0.30f * kotlin.math.sin(p)
+            b2 = 0.55f + 0.30f * kotlin.math.sin(p * 1.25f + 2.1f)
+            b3 = 0.70f + 0.30f * kotlin.math.sin(p * 0.9f + 4.2f)
+        } else if (isPlaying) {
+            b1 = 0.55f; b2 = 0.85f; b3 = 0.65f
+        } else {
+            b1 = 0.40f; b2 = 0.70f; b3 = 0.40f
+        }
+
+        val h1 = mh * b1
         drawRoundRect(
             color = barColor,
             topLeft = Offset(0f, mh - h1),
@@ -93,7 +83,7 @@ fun TvMiniEqualizer(
             cornerRadius = cornerRadius,
         )
 
-        val h2 = mh * bar2.value
+        val h2 = mh * b2
         drawRoundRect(
             color = barColor,
             topLeft = Offset(bw + bs, mh - h2),
@@ -101,7 +91,7 @@ fun TvMiniEqualizer(
             cornerRadius = cornerRadius,
         )
 
-        val h3 = mh * bar3.value
+        val h3 = mh * b3
         drawRoundRect(
             color = barColor,
             topLeft = Offset((bw + bs) * 2f, mh - h3),

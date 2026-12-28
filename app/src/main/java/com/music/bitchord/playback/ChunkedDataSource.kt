@@ -45,6 +45,7 @@ import java.io.InterruptedIOException
 class ChunkedDataSource(
     private val upstream: DataSource,
     private val chunkBytes: Long,
+    private val initialChunkBytes: Long = chunkBytes,
 ) : DataSource {
 
     private var baseSpec: DataSpec? = null
@@ -53,6 +54,7 @@ class ChunkedDataSource(
     private var chunkRemaining = 0L
     private var chunkOpen = false
     private var rangeBytes = chunkBytes
+    private var isFirstChunk = true
 
     /** Set when the request can't be improved on, and is simply forwarded. */
     private var passthrough = false
@@ -96,6 +98,7 @@ class ChunkedDataSource(
         }
 
         passthrough = false
+        isFirstChunk = true
         val end = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
             total
         } else {
@@ -108,7 +111,9 @@ class ChunkedDataSource(
     }
 
     private fun openChunk() {
-        val length = minOf(rangeBytes, bytesRemaining)
+        val targetChunk = if (isFirstChunk && position == 0L) initialChunkBytes else rangeBytes
+        isFirstChunk = false
+        val length = minOf(targetChunk, bytesRemaining)
         val spec = requireNotNull(baseSpec).buildUpon()
             .setPosition(position)
             .setLength(length)
@@ -204,8 +209,9 @@ class ChunkedDataSource(
     class Factory(
         private val upstream: DataSource.Factory,
         private val chunkBytes: Long,
+        private val initialChunkBytes: Long = chunkBytes,
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            ChunkedDataSource(upstream.createDataSource(), chunkBytes)
+            ChunkedDataSource(upstream.createDataSource(), chunkBytes, initialChunkBytes)
     }
 }

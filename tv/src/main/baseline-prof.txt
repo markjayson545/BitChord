@@ -1,6 +1,17 @@
-# Baseline profile for BitChord TV: ahead-of-time compilation for the TV UI
-# and shared playback/data classes on sideloaded installs via profileinstaller.
+# Baseline profile for BitChord TV: ahead-of-time compilation for the TV UI,
+# Compose runtime/UI/foundation, Media3, Coil, and shared playback/data classes
+# on sideloaded installs via profileinstaller.
 HSPLcom/music/bitchord/**->**(**)**
 Lcom/music/bitchord/**;
 HSPLandroidx/tv/**->**(**)**
 Landroidx/tv/**;
+HSPLandroidx/compose/runtime/**->**(**)**
+Landroidx/compose/runtime/**;
+HSPLandroidx/compose/ui/**->**(**)**
+Landroidx/compose/ui/**;
+HSPLandroidx/compose/foundation/**->**(**)**
+Landroidx/compose/foundation/**;
+HSPLandroidx/media3/**->**(**)**
+Landroidx/media3/**;
+HSPLcoil3/**->**(**)**
+Lcoil3/**;

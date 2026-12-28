@@ -21,20 +21,35 @@ object BetterLyrics {
     private const val BASE = "https://lyrics-api.boidu.dev/getLyrics"
     private const val PORTATO = "https://lyrics-api.boidu.dev/qq/getLyrics"
 
+    suspend fun lyrics(query: LyricsQuery): List<LyricLine>? = fetchVariants(BASE, query)
+
     suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
-    ): List<LyricLine>? = fetch(BASE, title, artist, durationMs, album)
+    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, album, durationMs))
 
     /** QQ Music's karaoke timings through BetterLyrics' Portato endpoint. */
+    suspend fun portato(query: LyricsQuery): List<LyricLine>? = fetchVariants(PORTATO, query)
+
     suspend fun portato(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
-    ): List<LyricLine>? = fetch(PORTATO, title, artist, durationMs, album)
+    ): List<LyricLine>? = portato(LyricsQuery.from(title, artist, album, durationMs))
+
+    private suspend fun fetchVariants(
+        endpoint: String,
+        query: LyricsQuery,
+    ): List<LyricLine>? {
+        for ((variantTitle, variantArtist) in query.queryVariants()) {
+            val found = fetch(endpoint, variantTitle, variantArtist, query.durationMs, query.album)
+            if (!found.isNullOrEmpty()) return found
+        }
+        return null
+    }
 
     private suspend fun fetch(
         endpoint: String,
@@ -54,6 +69,9 @@ object BetterLyrics {
             .build()
 
         val body = lyricsGet(url.toString()) ?: return@withContext null
-        ProviderLyrics.parse(body)
+        val parsed = ProviderLyrics.parseDocument(body) ?: return@withContext null
+        if (!LyricsMatch.matchesBodyDuration(parsed.bodyDurationMs, durationMs)) return@withContext null
+        if (!LyricsMatch.matchesLyricSpan(parsed.lines, durationMs)) return@withContext null
+        parsed.lines
     }
 }

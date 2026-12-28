@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import { MessageSquareQuote, Mic, Mic2, MicOff } from 'lucide-react';
 import type { TvStateSnapshot } from '../types';
+import { sizedThumb } from '../thumb';
 import { useLivePosition } from '../hooks/useTvState';
 
 interface MiniNowPlayingProps {
@@ -54,8 +55,9 @@ export function MiniNowPlaying({
                 {state.nowPlaying.thumbnailUrl ? (
                   <motion.img
                     key={state.nowPlaying.thumbnailUrl}
-                    src={state.nowPlaying.thumbnailUrl}
+                    src={sizedThumb(state.nowPlaying.thumbnailUrl, 96)}
                     alt=""
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     initial={{ opacity: 0, scale: 0.88 }}
                     animate={{ opacity: 1, scale: 1 }}

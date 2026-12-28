@@ -1,5 +1,7 @@
 package com.music.bitchord.playback
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
@@ -50,6 +52,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 object MusicOnlyPlayback {
 
     private const val TAG = "BitChord"
+    private const val PREFS_NAME = "bitchord_music_only"
+    private const val KEY_KEPT = "kept_video_ids"
 
     /** How long a row waits for its audio version before playing the original music video. */
     const val ANSWER_TIMEOUT_MS = 15_000L
@@ -64,6 +68,34 @@ object MusicOnlyPlayback {
 
     /** The hold's own limit, past [ANSWER_TIMEOUT_MS]: nothing may wait on the service forever. */
     private const val HOLD_LIMIT_MS = ANSWER_TIMEOUT_MS + 5_000L
+
+    private var prefs: SharedPreferences? = null
+
+    /**
+     * Opens the kept set's backing store and restores it. Called from the
+     * application before any playback: without this, a process death (routine
+     * on TVs) forgot every manual switch-to-video, and a restored video row
+     * was converted straight back to its audio version.
+     */
+    @Synchronized
+    fun init(context: Context) {
+        prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val restored = prefs?.getStringSet(KEY_KEPT, null)
+        if (!restored.isNullOrEmpty()) {
+            kept.value = restored
+        }
+    }
+
+    /** Test-only dependency injection; production uses [init]. */
+    @Synchronized
+    internal fun initForTesting(testPrefs: SharedPreferences) {
+        prefs = testPrefs
+        kept.value = testPrefs.getStringSet(KEY_KEPT, null).orEmpty()
+    }
+
+    private fun persistKept() {
+        prefs?.edit()?.putStringSet(KEY_KEPT, kept.value)?.apply()
+    }
 
     /** Videos the listener switched to by hand from the player, which stay videos. */
     private val kept = MutableStateFlow<Set<String>>(emptySet())
@@ -114,16 +146,25 @@ object MusicOnlyPlayback {
     /** A later play asks again, as a failed lookup may only have been the network. */
     fun forgetExcept(videoIds: Set<String>) = decide { settled.update { it intersect videoIds } }
 
-    /** The listener switched to [videoId] by hand. */
-    fun keep(videoId: String) = decide { kept.update { it + videoId } }
+    /** The listener switched to [videoId] by hand. Persisted: see [init]. */
+    fun keep(videoId: String) {
+        decide { kept.update { it + videoId } }
+        persistKept()
+    }
 
     /** The listener switched away from [videoId] by hand. */
-    fun letGo(videoId: String) = decide { kept.update { it - videoId } }
+    fun letGo(videoId: String) {
+        decide { kept.update { it - videoId } }
+        persistKept()
+    }
 
     /** The setting changed, so nothing decided under the old value stands. */
-    fun reset() = decide {
-        kept.value = emptySet()
-        settled.value = emptySet()
+    fun reset() {
+        decide {
+            kept.value = emptySet()
+            settled.value = emptySet()
+        }
+        persistKept()
     }
 
     private suspend fun awaitAnswer(videoId: String) {

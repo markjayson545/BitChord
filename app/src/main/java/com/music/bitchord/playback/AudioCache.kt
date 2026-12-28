@@ -257,31 +257,23 @@ object AudioCache {
         // without resolving, then refuses the correct 320kbps replacement as
         // no quality gain. Drop only the substitution-capable entries once;
         // ordinary YouTube cache entries remain warm.
-        val state = context.getSharedPreferences(CACHE_STATE_PREFS, Context.MODE_PRIVATE)
-        // Replaces wiping the whole cache on every app update, which emptied
-        // the Cached songs folder each time a new build was installed. Only a
-        // build that actually changes what a key means, or how its bytes are
-        // laid out, bumps [CACHE_FORMAT]. An install that has never recorded a
-        // format is taken to be current rather than wiped.
-        val format = state.getInt(KEY_CACHE_FORMAT, -1)
-        if (format in 0 until CACHE_FORMAT) {
-            cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
-            TrackLog.d(TAG, "cleared the song cache for cache format $CACHE_FORMAT")
-        }
-        if (format != CACHE_FORMAT) state.edit().putInt(KEY_CACHE_FORMAT, CACHE_FORMAT).apply()
-        if (state.getInt(KEY_MATCHING_SCHEMA, 0) < MATCHING_SCHEMA) {
-            val stale = cache.keys.filter { it.endsWith(ALT_SUFFIX) }
-            stale.forEach { runCatching { cache.removeResource(it) } }
-            state.edit().putInt(KEY_MATCHING_SCHEMA, MATCHING_SCHEMA).apply()
-            TrackLog.d(TAG, "invalidated ${stale.size} source cache entries after matcher upgrade")
-        }
-        // Nothing is playing yet, so a partial addon file has nobody to finish
-        // it — see [dropForeignEntries]. Whole ones stay.
-        dropForeignEntries(keep = emptySet())
-        // A SimpleCache can only be opened once per process, so the ceiling
-        // moves by mutating this evictor rather than reopening the cache —
-        // see [DynamicLruCacheEvictor].
-        scope.launch {
+        // Run stale-format cleanup, foreign-entry pruning, and budget enforcement
+        // off the main thread so cold start does not stall on cache directory scans.
+        scope.launch(Dispatchers.IO) {
+            val state = context.getSharedPreferences(CACHE_STATE_PREFS, Context.MODE_PRIVATE)
+            val format = state.getInt(KEY_CACHE_FORMAT, -1)
+            if (format in 0 until CACHE_FORMAT) {
+                cache.keys.toList().forEach { runCatching { cache.removeResource(it) } }
+                TrackLog.d(TAG, "cleared the song cache for cache format $CACHE_FORMAT")
+            }
+            if (format != CACHE_FORMAT) state.edit().putInt(KEY_CACHE_FORMAT, CACHE_FORMAT).apply()
+            if (state.getInt(KEY_MATCHING_SCHEMA, 0) < MATCHING_SCHEMA) {
+                val stale = cache.keys.filter { it.endsWith(ALT_SUFFIX) }
+                stale.forEach { runCatching { cache.removeResource(it) } }
+                state.edit().putInt(KEY_MATCHING_SCHEMA, MATCHING_SCHEMA).apply()
+                TrackLog.d(TAG, "invalidated ${stale.size} source cache entries after matcher upgrade")
+            }
+            dropForeignEntries(keep = emptySet())
             AppSettings.audioCacheLimitBytes.collect { maxBytes ->
                 evictor.maxBytes = maxBytes
                 evictor.applyNow(cache)

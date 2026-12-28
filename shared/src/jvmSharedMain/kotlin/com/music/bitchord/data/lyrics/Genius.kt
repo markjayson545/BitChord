@@ -61,17 +61,69 @@ object Genius {
             .build()
     }
 
-    suspend fun lyrics(title: String, artist: String): List<LyricLine>? = withContext(Dispatchers.IO) {
+    suspend fun lyrics(query: LyricsQuery): List<LyricLine>? = withContext(Dispatchers.IO) {
         runCatching {
-            scrapeLyrics(title, artist)
+            scrapeLyrics(query)
         }.getOrNull()
     }
 
-    private fun scrapeLyrics(title: String, artist: String): List<LyricLine>? {
-        val cleanTitle = cleanQuery(title)
-        val cleanArtist = cleanQuery(artist)
+    suspend fun lyrics(title: String, artist: String): List<LyricLine>? =
+        lyrics(LyricsQuery.from(title, artist))
 
-        // If the title is in "Artist - Title" format, extract both parts
+    private fun scrapeLyrics(query: LyricsQuery): List<LyricLine>? {
+        val searchAttempts = mutableListOf<SearchAttempt>()
+
+        // 1. Structured query variants (keep feat credits in title or artist; preserve editions).
+        for ((variantTitle, variantArtist) in query.queryVariants()) {
+            val cleanedTitle = cleanQuery(variantTitle)
+            val cleanedArtist = cleanQuery(variantArtist)
+            val (extractedTitle, extractedArtist) = splitArtistTitle(cleanedTitle, cleanedArtist)
+            if (extractedTitle.isNotBlank()) {
+                searchAttempts.add(
+                    SearchAttempt(
+                        query = "$extractedArtist $extractedTitle".trim(),
+                        title = extractedTitle,
+                        artist = extractedArtist,
+                    ),
+                )
+            }
+        }
+
+        // 2. Fallback to stripped bracket-free title ONLY when there are no
+        // featured artists and no edition/version markers (avoids matching solo/wrong cuts).
+        val hasDistinguishingMeta = query.featuredArtists.isNotEmpty() ||
+            LyricsMatch.versionTokensOf(query.rawTitle).isNotEmpty()
+        if (!hasDistinguishingMeta) {
+            val cleanedTitle = cleanQuery(query.uploadCleanedTitle)
+            val cleanedArtist = cleanQuery(query.searchArtist)
+            val (extractedTitle, extractedArtist) = splitArtistTitle(cleanedTitle, cleanedArtist)
+            val titleWithoutBrackets = extractedTitle
+                .replace(BRACKETED_CONTENT, " ")
+                .replace(NON_ALPHANUMERIC, " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (extractedArtist.isNotBlank() && titleWithoutBrackets.isNotBlank() && titleWithoutBrackets != extractedTitle) {
+                searchAttempts.add(
+                    SearchAttempt("$extractedArtist $titleWithoutBrackets".trim(), titleWithoutBrackets, extractedArtist),
+                )
+            }
+        }
+
+        val distinctAttempts = searchAttempts.distinctBy { it.query }
+
+        val songUrl = distinctAttempts.asSequence()
+            .mapNotNull { attempt -> searchSongUrl(attempt.query, query.rawTitle, attempt.artist.ifBlank { query.searchArtist }) }
+            .firstOrNull() ?: return null
+
+        val html = fetchHtml(songUrl)
+        if (html.isNullOrBlank()) return null
+
+        val lines = parseHtml(html)
+        if (lines.isNullOrEmpty()) return null
+        return lines
+    }
+
+    private fun splitArtistTitle(cleanTitle: String, cleanArtist: String): Pair<String, String> {
         val titleParts = if (cleanTitle.contains(TITLE_SEPARATOR)) {
             cleanTitle.split(TITLE_SEPARATOR, limit = 2)
         } else null
@@ -90,49 +142,7 @@ object Genius {
             else -> cleanArtist
         }
 
-        val titleWithoutBrackets = extractedTitle
-            .replace(BRACKETED_CONTENT, " ")
-            .replace(NON_ALPHANUMERIC, " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
-        val searchAttempts = mutableListOf<SearchAttempt>()
-
-        // 1. Extracted artist + extracted title
-        if (extractedArtist.isNotBlank() && extractedTitle.isNotBlank()) {
-            searchAttempts.add(SearchAttempt("$extractedArtist $extractedTitle".trim(), extractedTitle, extractedArtist))
-        }
-
-        // 2. Extracted artist + title without brackets
-        if (extractedArtist.isNotBlank() && titleWithoutBrackets.isNotBlank() && titleWithoutBrackets != extractedTitle) {
-            searchAttempts.add(SearchAttempt("$extractedArtist $titleWithoutBrackets".trim(), titleWithoutBrackets, extractedArtist))
-        }
-
-        // 3. Clean artist + clean title (in case separator wasn't Artist - Title)
-        if (cleanTitle != extractedTitle) {
-            searchAttempts.add(SearchAttempt("$cleanArtist $cleanTitle".trim(), cleanTitle, cleanArtist))
-            searchAttempts.add(SearchAttempt(cleanTitle, extractedTitle, extractedArtist))
-        }
-
-        // 4. Standalone extracted title without artist prefix
-        if (titleWithoutBrackets.isNotBlank()) {
-            searchAttempts.add(SearchAttempt(titleWithoutBrackets, titleWithoutBrackets, extractedArtist))
-        } else if (extractedTitle.isNotBlank()) {
-            searchAttempts.add(SearchAttempt(extractedTitle, extractedTitle, extractedArtist))
-        }
-
-        val distinctAttempts = searchAttempts.distinctBy { it.query }
-
-        val songUrl = distinctAttempts.asSequence()
-            .mapNotNull { attempt -> searchSongUrl(attempt.query, attempt.title, attempt.artist) }
-            .firstOrNull() ?: return null
-
-        val html = fetchHtml(songUrl)
-        if (html.isNullOrBlank()) return null
-
-        val lines = parseHtml(html)
-        if (lines.isNullOrEmpty()) return null
-        return lines
+        return extractedTitle to extractedArtist
     }
 
     /**
@@ -163,44 +173,40 @@ object Genius {
         }.getOrNull()
     }
 
-    private fun bestMatch(
+    fun bestMatch(
         candidates: List<JsonObject>,
         targetTitle: String,
         targetArtist: String,
     ): JsonObject? {
         if (candidates.isEmpty()) return null
-        val normTitle = targetTitle.lowercase(Locale.ROOT)
-        val normArtist = targetArtist.lowercase(Locale.ROOT)
+        val cleanedTarget = cleanQuery(targetTitle)
+        val (effectiveTitle, effectiveArtist) = splitArtistTitle(cleanedTarget, cleanQuery(targetArtist))
+        val normTitle = effectiveTitle.lowercase(Locale.ROOT)
 
-        val scored = candidates.mapNotNull { item ->
-            val title = item["title"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.ROOT) ?: ""
-            val artist = item["artist_names"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.ROOT) ?: ""
-            var score = 0
-
-            val titleMatches = normTitle.isNotBlank() && (title == normTitle || title.contains(normTitle) || normTitle.contains(title))
-            val artistMatches = normArtist.isNotBlank() && (artist == normArtist || artist.contains(normArtist) || normArtist.contains(artist))
-
-            if (!titleMatches && !artistMatches) return@mapNotNull null
-
-            if (title == normTitle) score += 50
-            else if (titleMatches) score += 25
-
-            if (artistMatches) {
-                if (artist == normArtist) score += 40
-                else score += 20
-            }
-
-            // Penalize translations / instrumentals / reviews unless specifically requested
+        // Filter out non-lyric pages (translations, tracklists, album art) unless explicitly requested.
+        val usable = candidates.filterNot { item ->
             val path = item["path"]?.jsonPrimitive?.contentOrNull ?: ""
-            if (path.contains("translation", ignoreCase = true) && !normTitle.contains("translation")) score -= 30
-            if (path.contains("türkçe", ignoreCase = true) || path.contains("polskie-tlumaczenie", ignoreCase = true)) score -= 40
-            if (path.contains("tracklist", ignoreCase = true) || path.contains("album-art", ignoreCase = true)) score -= 50
-
-            if (score <= 0) return@mapNotNull null
-
-            Pair(item, score)
+            (path.contains("translation", ignoreCase = true) && !normTitle.contains("translation")) ||
+                path.contains("türkçe", ignoreCase = true) ||
+                path.contains("polskie-tlumaczenie", ignoreCase = true) ||
+                path.contains("tracklist", ignoreCase = true) ||
+                path.contains("album-art", ignoreCase = true)
         }
-        return scored.maxByOrNull { it.second }?.first
+
+        // Require core title, version qualifiers, artist overlap, and bidirectional
+        // featured-artist agreement via LyricsMatch — never accept artist-only or
+        // solo-for-feat hits.
+        return LyricsMatch.pickBest(
+            items = usable,
+            wantedTitle = effectiveTitle,
+            wantedArtist = effectiveArtist,
+            durationMs = 0L,
+        ) { item ->
+            LyricsMatch.Candidate(
+                title = item["title"]?.jsonPrimitive?.contentOrNull,
+                artist = item["artist_names"]?.jsonPrimitive?.contentOrNull,
+            )
+        }
     }
 
     /**
@@ -345,7 +351,7 @@ object Genius {
     }
     private val NOISE by lazy {
         Regex(
-            """\s*[(\[]\s*(?:from|feat\.?|ft\.?|featuring|with|prod\.?|produced by|official|lyrical|video|audio|remix|music video|visualizer|mv|hd|4k|hq|full song)[^)\]]*[)\]]|""" +
+            """\s*[(\[]\s*(?:from|prod\.?|produced by|official|lyrical|video|audio|music video|visualizer|mv|hd|4k|hq|full song)[^)\]]*[)\]]|""" +
                 """\s*\b(?:official\s+(?:music\s+)?(?:video|audio)|lyrical(?:\s+video)?|full\s+song|4k\s+video|hd\s+video|music\s+video)\b""",
             RegexOption.IGNORE_CASE,
         )

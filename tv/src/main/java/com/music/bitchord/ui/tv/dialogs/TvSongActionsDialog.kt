@@ -24,6 +24,8 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.OndemandVideo
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Radio
@@ -34,9 +36,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -60,6 +62,7 @@ import com.music.bitchord.playback.commitRadioQueue
 import com.music.bitchord.playback.playSongs
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.ui.MainViewModel
+import com.music.bitchord.ui.player.MusicVideoEngine
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvArtwork
 import com.music.bitchord.ui.tv.components.TvDialog
@@ -68,6 +71,7 @@ import com.music.bitchord.ui.tv.components.TvListRow
 import com.music.bitchord.ui.tv.components.TvSongRow
 import com.music.bitchord.ui.tv.components.TvTextField
 import com.music.bitchord.ui.tv.components.tvInitialFocus
+import com.music.bitchord.ui.tv.player.tvVideoQualityLabel
 import com.music.bitchord.ui.tv.theme.TvGlass
 import com.music.bitchord.ui.tv.theme.TvType
 import kotlinx.coroutines.launch
@@ -116,10 +120,13 @@ fun TvSongActionMenuDialog(
     onToggleLike: () -> Unit,
     onOpenAlbum: ((String) -> Unit)? = null,
     onOpenArtist: ((String) -> Unit)? = null,
+    onToggleVersion: (() -> Unit)? = null,
+    isVideoVersion: Boolean = song.isVideo,
+    versionMissing: Boolean = false,
+    showVideoQuality: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var sheet by remember { mutableStateOf(SongSheet.Actions) }
     val sleepDeadline by SleepTimer.deadline.collectAsStateWithLifecycle()
     val sleepAfterTrack by SleepTimer.afterTrack.collectAsStateWithLifecycle()
@@ -127,6 +134,7 @@ fun TvSongActionMenuDialog(
     val karaokeFeature by AppSettings.karaokeFeature.collectAsStateWithLifecycle()
     val karaokeEnabled by AppSettings.karaokeEnabled.collectAsStateWithLifecycle()
     val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
+    val videoQuality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
     val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
 
     when (sheet) {
@@ -140,6 +148,10 @@ fun TvSongActionMenuDialog(
         }
         SongSheet.Equalizer -> {
             TvEqualizerDialog(onDismiss = onDismiss)
+            return
+        }
+        SongSheet.VideoQuality -> {
+            TvVideoQualityDialog(onDismiss = onDismiss)
             return
         }
         SongSheet.Actions -> Unit
@@ -168,7 +180,7 @@ fun TvSongActionMenuDialog(
                     onClick = {
                         mediaController?.let {
                             if (it.mediaItemCount == 0) {
-                                scope.launch { it.playSongs(listOf(song), 0) }
+                                viewModel.viewModelScope.launch { it.playSongs(listOf(song), 0) }
                             } else {
                                 val insertAt = (it.currentMediaItemIndex + 1).coerceIn(0, it.mediaItemCount)
                                 it.addMediaItem(insertAt, song.toMediaItem())
@@ -186,7 +198,7 @@ fun TvSongActionMenuDialog(
                     onClick = {
                         mediaController?.let {
                             if (it.mediaItemCount == 0) {
-                                scope.launch { it.playSongs(listOf(song), 0) }
+                                viewModel.viewModelScope.launch { it.playSongs(listOf(song), 0) }
                             } else {
                                 it.addMediaItem(song.toMediaItem())
                             }
@@ -202,7 +214,7 @@ fun TvSongActionMenuDialog(
                     trailingIcon = Icons.Rounded.Radio,
                     onClick = {
                         val controller = mediaController
-                        if (controller != null) scope.launch { controller.startStation(song) }
+                        if (controller != null) viewModel.viewModelScope.launch { controller.startStation(song) }
                         onDismiss()
                     },
                 )
@@ -248,6 +260,36 @@ fun TvSongActionMenuDialog(
                     )
                 }
             }
+            if (onToggleVersion != null) {
+                item(contentType = "action") {
+                    val versionTitle = when {
+                        versionMissing && isVideoVersion -> "No Audio Version"
+                        versionMissing -> "No Video Version"
+                        isVideoVersion -> "Switch to Music Only"
+                        else -> "Switch to Video"
+                    }
+                    TvListRow(
+                        title = versionTitle,
+                        trailingIcon = if (isVideoVersion) Icons.Rounded.MusicNote else Icons.Rounded.OndemandVideo,
+                        enabled = !versionMissing,
+                        onClick = {
+                            onToggleVersion()
+                            onDismiss()
+                        },
+                    )
+                }
+            }
+            if (showVideoQuality && videoQuality.heights.size >= 2) {
+                item(contentType = "action") {
+                    val qualityLabel = videoQuality.held?.let(::tvVideoQualityLabel) ?: "Auto"
+                    TvListRow(
+                        title = "Video Quality",
+                        value = qualityLabel,
+                        trailingIcon = Icons.Rounded.OndemandVideo,
+                        onClick = { sheet = SongSheet.VideoQuality },
+                    )
+                }
+            }
             if (karaokeFeature && hasRemoteKaraoke) {
                 item(contentType = "action") {
                     TvListRow(
@@ -288,7 +330,7 @@ fun TvSongActionMenuDialog(
     }
 }
 
-private enum class SongSheet { Actions, Playlist, Sleep, Equalizer }
+private enum class SongSheet { Actions, Playlist, Sleep, Equalizer, VideoQuality }
 
 /**
  * A station seeded from [song], as the phone builds one: YouTube's radio for
@@ -430,6 +472,44 @@ fun TvSleepTimerDialog(onDismiss: () -> Unit) {
                     destructive = true,
                     onClick = {
                         SleepTimer.cancel()
+                        onDismiss()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** Picks the music video playback resolution: Auto, or one of the renditions offered. */
+@Composable
+fun TvVideoQualityDialog(onDismiss: () -> Unit) {
+    val quality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
+    val selected = if (quality.held == null || quality.held !in quality.heights) {
+        quality.activeHeight
+    } else {
+        quality.held
+    }
+
+    TvDialog(title = "Video Quality", message = "Applies to music videos on this TV.", onDismissRequest = onDismiss) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            TvListRow(
+                title = "Auto",
+                value = if (quality.held == null) selected?.let(::tvVideoQualityLabel) else null,
+                trailingIcon = if (quality.held == null) Icons.Rounded.Check else null,
+                modifier = Modifier.tvInitialFocus(),
+                onClick = {
+                    MusicVideoEngine.setQuality(null)
+                    onDismiss()
+                },
+            )
+            quality.heights.forEach { height ->
+                val isSelected = quality.held != null && selected == height
+                TvListRow(
+                    title = tvVideoQualityLabel(height),
+                    value = "${height}p",
+                    trailingIcon = if (isSelected) Icons.Rounded.Check else null,
+                    onClick = {
+                        MusicVideoEngine.setQuality(height)
                         onDismiss()
                     },
                 )

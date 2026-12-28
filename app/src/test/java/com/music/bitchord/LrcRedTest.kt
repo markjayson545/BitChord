@@ -93,6 +93,18 @@ class LrcRedTest {
     """.trimIndent()
 
     @Test
+    fun `bad blood feat kendrick rejects solo cut`() {
+        val badBloodHits = listOf(
+            LrcRed.Hit(isrc = "USUG12306001", title = "Bad Blood (Taylor's Version)", artist = "Taylor Swift", duration = 211.0),
+            LrcRed.Hit(isrc = "USUG12306002", title = "Bad Blood (Taylor's Version)", artist = "Taylor Swift, Kendrick Lamar", duration = 200.0),
+        )
+        val feat = LrcRed.best(badBloodHits, "Bad Blood (feat. Kendrick Lamar) (Taylor's Version)", "Taylor Swift", 200_000L)
+        assertEquals("USUG12306002", feat?.isrc)
+        val soloOnly = listOf(badBloodHits.first())
+        assertNull(LrcRed.best(soloOnly, "Bad Blood (feat. Kendrick Lamar) (Taylor's Version)", "Taylor Swift", 200_000L))
+    }
+
+    @Test
     fun `its ttml reads as word timed with the echo kept apart`() {
         val line = TtmlLyrics.parse(blindingLights).single { !it.isGap }
         assertEquals("I'm just calling back to let you know", line.text)

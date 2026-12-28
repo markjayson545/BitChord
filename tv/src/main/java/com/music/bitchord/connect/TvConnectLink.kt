@@ -372,10 +372,12 @@ internal class TvConnectLink private constructor(
             runCatching { ws.close(CloseReason(CloseReason.Codes.NORMAL, reason)) }
         }
 
+        private val closeScope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
+        )
+
         private fun closeAsync(ws: WebSocketSession, reason: String) {
-            Thread {
-                kotlinx.coroutines.runBlocking { closeNow(ws, reason) }
-            }.start()
+            closeScope.launch { closeNow(ws, reason) }
         }
     }
 }

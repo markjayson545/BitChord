@@ -100,7 +100,7 @@ object LanConnect {
         )
         session = sess
         manager = mgr
-        mgr.start()
+        mgr.startAsync(initialDelayMs = 3_000L)
     }
 
     // ---- Settings ---------------------------------------------------------------

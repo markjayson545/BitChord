@@ -43,6 +43,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.compose.LocalPlatformContext
+import coil3.request.ImageRequest
+import coil3.size.Precision
 import com.music.bitchord.data.model.HomeShelf
 import com.music.bitchord.data.model.MoodGenre
 import com.music.bitchord.data.model.MoodGenreSection
@@ -172,8 +175,19 @@ fun MoodGenreSleeve(
     item: MoodGenre,
     modifier: Modifier = Modifier,
     titleStyle: TextStyle = MaterialTheme.typography.titleMedium,
+    enableTextShadow: Boolean = true,
 ) {
+    val context = LocalPlatformContext.current
     val tone = remember(item.stripeColor, item.title) { moodTone(item) }
+    val artworkRequest = remember(context, item.thumbnailUrl) {
+        item.thumbnailUrl?.let { url ->
+            ImageRequest.Builder(context)
+                .data(url)
+                .size(256)
+                .precision(Precision.INEXACT)
+                .build()
+        }
+    }
     Box(modifier = modifier.background(tone.stripe)) {
         Box(
             Modifier
@@ -182,9 +196,9 @@ fun MoodGenreSleeve(
                 .fillMaxWidth(1f - MOOD_STRIPE_FRACTION)
                 .background(tone.placeholder),
         ) {
-            item.thumbnailUrl?.let { artwork ->
+            if (artworkRequest != null) {
                 AsyncImage(
-                    model = artwork,
+                    model = artworkRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     colorFilter = tone.duotone,
@@ -201,9 +215,13 @@ fun MoodGenreSleeve(
         )
         Text(
             text = item.title,
-            style = titleStyle.copy(
-                shadow = Shadow(Color.Black.copy(alpha = .35f), offset = Offset(0f, 1f), blurRadius = 6f),
-            ),
+            style = if (enableTextShadow) {
+                titleStyle.copy(
+                    shadow = Shadow(Color.Black.copy(alpha = .35f), offset = Offset(0f, 1f), blurRadius = 6f),
+                )
+            } else {
+                titleStyle
+            },
             fontWeight = FontWeight.Bold,
             color = Color.White,
             maxLines = 2,

@@ -332,25 +332,35 @@ val LocalTvChrome = staticCompositionLocalOf { TvChrome() }
 @Composable
 fun TvChromeScrollEffect(state: LazyListState) {
     val chrome = LocalTvChrome.current
+    val reduceAnimation = LocalTvPerformance.current.reduceAnimation
     val scrolled by remember(state) {
         derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 32 }
     }
     LaunchedEffect(scrolled, chrome.epoch) { chrome.contentScrolled = scrolled }
     val seen = remember { chrome.scrollToTopRequests }
     val requests = chrome.scrollToTopRequests
-    LaunchedEffect(requests) { if (requests != seen) state.animateScrollToItem(0) }
+    LaunchedEffect(requests, reduceAnimation) {
+        if (requests != seen) {
+            if (reduceAnimation) state.scrollToItem(0) else state.animateScrollToItem(0)
+        }
+    }
 }
 
 @Composable
 fun TvChromeScrollEffect(state: LazyGridState) {
     val chrome = LocalTvChrome.current
+    val reduceAnimation = LocalTvPerformance.current.reduceAnimation
     val scrolled by remember(state) {
         derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 32 }
     }
     LaunchedEffect(scrolled, chrome.epoch) { chrome.contentScrolled = scrolled }
     val seen = remember { chrome.scrollToTopRequests }
     val requests = chrome.scrollToTopRequests
-    LaunchedEffect(requests) { if (requests != seen) state.animateScrollToItem(0) }
+    LaunchedEffect(requests, reduceAnimation) {
+        if (requests != seen) {
+            if (reduceAnimation) state.scrollToItem(0) else state.animateScrollToItem(0)
+        }
+    }
 }
 
 /** For screens that never scroll under the bar (two-pane Library, Settings). */
@@ -415,8 +425,9 @@ fun <T> TvRow(
     // the one on the margin — never on whichever card happened to be nearest.
     val entry = remember { FocusRequester() }
     val density = LocalDensity.current
+    val reduceAnimation = LocalTvPerformance.current.reduceAnimation
 
-    LaunchedEffect(focused) {
+    LaunchedEffect(focused, reduceAnimation) {
         if (focused < 0) return@LaunchedEffect
         val info = state.layoutInfo
         val itemSize = info.visibleItemsInfo.firstOrNull()?.size ?: return@LaunchedEffect
@@ -429,7 +440,7 @@ fun <T> TvRow(
         }
         if (next != first || state.firstVisibleItemIndex != next || state.firstVisibleItemScrollOffset != 0) {
             first = next
-            state.animateScrollToItem(next)
+            if (reduceAnimation) state.scrollToItem(next) else state.animateScrollToItem(next)
         }
     }
 
@@ -580,7 +591,10 @@ fun TvLockup(
     } else {
         animateDpAsState(targetDrop, LiftDpSpring, label = "captionDrop")
     }
-    val artworkPx = if (width != Dp.Unspecified && width <= 135.dp) 256 else 320
+    val artworkPx = when {
+        width != Dp.Unspecified && width <= 135.dp -> if (perf.isLowRam) 192 else 256
+        else -> if (perf.isLowRam) 240 else 320
+    }
 
     Column(
         // Dp.Unspecified fills the cell it's given — a grid column rather than a shelf slot.
@@ -986,9 +1000,11 @@ fun TvMoodCard(
     modifier: Modifier = Modifier,
 ) {
     val interaction = remember { MutableInteractionSource() }
+    val perf = LocalTvPerformance.current
     MoodGenreSleeve(
         item = item,
         titleStyle = TvType.Body.copy(fontSize = 14.sp),
+        enableTextShadow = perf.shadowsEnabled,
         modifier = modifier
             .aspectRatio(MOOD_CARD_ASPECT)
             .tvLift(interaction, RoundedCornerShape(13.dp), focusedScale = 1.07f)

@@ -9,6 +9,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.music.bitchord.BuildConfig
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** A phone this TV knows of: paired, discovered on the network, or both. */
 data class TvConnectDevice(
@@ -139,31 +141,43 @@ internal class TvConnectManager(
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
-    private var started = false
+    private val started = AtomicBoolean(false)
+    private var startupDelayJob: Job? = null
+    @Volatile private var cachedPaired: List<TvPairedPhone> = emptyList()
 
-    fun start() {
-        if (started) return
-        started = true
-        val opened = TvConnectStore.open(context)
-        if (opened == null) {
-            Log.w(TAG, "no secure storage for pairing keys; Connect stays off")
-            return
-        }
-        store = opened
-        _name.value = opened.customName ?: TvConnectStore.defaultName(context)
-        _paired.value = opened.paired().map { it.toPairedDevice() }
-        runCatching {
-            ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-                override fun onStart(owner: LifecycleOwner) {
-                    if (_enabled.value) rescan()
+    /**
+     * Opens secure storage and starts discovery off the main thread, delaying
+     * active mDNS/IP scanning by [initialDelayMs] so cold start stays uncontested.
+     */
+    fun startAsync(initialDelayMs: Long = 3_000L) {
+        if (!started.compareAndSet(false, true)) return
+        startupDelayJob = scope.launch {
+            val opened = TvConnectStore.open(context)
+            if (opened == null) {
+                Log.w(TAG, "no secure storage for pairing keys; Connect stays off")
+                return@launch
+            }
+            store = opened
+            cachedPaired = opened.paired()
+            _name.value = opened.customName ?: TvConnectStore.defaultName(context)
+            _paired.value = cachedPaired.map { it.toPairedDevice() }
+            withContext(Dispatchers.Main.immediate) {
+                runCatching {
+                    ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+                        override fun onStart(owner: LifecycleOwner) {
+                            if (_enabled.value) rescan()
+                        }
+                    })
                 }
-            })
-        }
-        if (opened.enabled) {
-            run()
-        } else {
-            _enabled.value = false
-            emitSnapshot()
+            }
+            if (opened.enabled) {
+                _enabled.value = true
+                if (initialDelayMs > 0L) delay(initialDelayMs)
+                if (_enabled.value) run()
+            } else {
+                _enabled.value = false
+                emitSnapshot()
+            }
         }
     }
 
@@ -175,9 +189,9 @@ internal class TvConnectManager(
         scanTimerJob?.cancel()
         scanTimerJob = scope.launch {
             while (isActive) {
-                delay(SCAN_MS)
-                val s = store ?: continue
-                if (s.paired().any { live[it.id]?.link == null }) {
+                val hasOfflinePaired = cachedPaired.any { live[it.id]?.link == null }
+                delay(if (hasOfflinePaired) SCAN_MS else IDLE_SCAN_MS)
+                if (cachedPaired.any { live[it.id]?.link == null }) {
                     rescan()
                 }
             }
@@ -185,6 +199,8 @@ internal class TvConnectManager(
     }
 
     private fun halt() {
+        startupDelayJob?.cancel()
+        startupDelayJob = null
         _enabled.value = false
         discovery.stop()
         scanTimerJob?.cancel()
@@ -204,6 +220,8 @@ internal class TvConnectManager(
     // ---- Settings ---------------------------------------------------------------
 
     fun setEnabled(on: Boolean) {
+        startupDelayJob?.cancel()
+        startupDelayJob = null
         val s = store ?: return
         s.enabled = on
         if (on) run() else halt()
@@ -221,7 +239,8 @@ internal class TvConnectManager(
     fun forget(id: String) {
         val s = store ?: return
         s.forget(id)
-        _paired.value = s.paired().map { it.toPairedDevice() }
+        cachedPaired = s.paired()
+        _paired.value = cachedPaired.map { it.toPairedDevice() }
         live.remove(id)?.link?.close("forgotten")
         emitSnapshot()
     }
@@ -266,10 +285,11 @@ internal class TvConnectManager(
 
     private suspend fun scan() {
         val s = store ?: return
+        val pairedPhones = s.paired().also { cachedPaired = it }
         val candidates = ArrayList<TvConnectDiscovery.FoundPhone>()
         candidates += discovery.currentMdns()
         // Last remembered IP for each paired phone not already found via mDNS.
-        for (phone in s.paired()) {
+        for (phone in pairedPhones) {
             val host = phone.host
             if (!host.isNullOrBlank() && candidates.none { it.id == phone.id }) {
                 candidates += TvConnectDiscovery.FoundPhone(
@@ -281,16 +301,20 @@ internal class TvConnectManager(
                 )
             }
         }
-        // Default gateways (phone hotspot or USB tether, plus emulator bridge).
-        for (host in discovery.gateways()) {
-            if (candidates.none { it.host == host }) {
-                candidates += TvConnectDiscovery.FoundPhone(
-                    id = null,
-                    name = null,
-                    host = host,
-                    port = ConnectProtocol.DEFAULT_PORT,
-                    via = TvConnectDiscovery.Via.GATEWAY,
-                )
+        // Default gateways (phone hotspot or USB tether, plus emulator bridge)
+        // only when there are still offline paired phones or no phones paired yet.
+        val allPairedConnected = pairedPhones.isNotEmpty() && pairedPhones.all { live[it.id]?.link != null }
+        if (!allPairedConnected) {
+            for (host in discovery.gateways()) {
+                if (candidates.none { it.host == host }) {
+                    candidates += TvConnectDiscovery.FoundPhone(
+                        id = null,
+                        name = null,
+                        host = host,
+                        port = ConnectProtocol.DEFAULT_PORT,
+                        via = TvConnectDiscovery.Via.GATEWAY,
+                    )
+                }
             }
         }
         candidates.map { candidate ->
@@ -708,7 +732,7 @@ internal class TvConnectManager(
     private fun entryFor(id: String): Live = live.computeIfAbsent(id) { Live() }
 
     private fun emitSnapshot() {
-        val storedPhones = store?.paired().orEmpty()
+        val storedPhones = cachedPaired
         val ids = LinkedHashSet<String>()
         storedPhones.forEach { ids += it.id }
         ids.addAll(live.keys)
@@ -728,8 +752,10 @@ internal class TvConnectManager(
                 addons = entry?.addons,
             )
         }
-        _devices.value = deviceList
-        _peers.value = deviceList
+        if (_devices.value != deviceList) {
+            _devices.value = deviceList
+        }
+        val peerList = deviceList
             .filter { it.connected }
             .map { d ->
                 LanConnect.Peer(
@@ -743,6 +769,9 @@ internal class TvConnectManager(
                     addons = d.addons,
                 )
             }
+        if (_peers.value != peerList) {
+            _peers.value = peerList
+        }
     }
 
     private fun own(s: TvConnectStore): TvConnectLink.OwnDevice = TvConnectLink.OwnDevice(
@@ -767,6 +796,7 @@ internal class TvConnectManager(
     companion object {
         private const val TAG = "BitChordConnect"
         private const val SCAN_MS = 12_000L
+        private const val IDLE_SCAN_MS = 60_000L
         private const val RECONNECT_DELAY_MS = 2_000L
     }
 }

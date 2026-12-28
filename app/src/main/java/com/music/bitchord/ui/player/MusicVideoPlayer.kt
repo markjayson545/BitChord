@@ -28,10 +28,27 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import android.net.Uri
+import android.os.Build
+import android.view.SurfaceView
+import android.view.View
+import java.io.File
+import com.music.bitchord.data.innertube.Innertube
+import com.music.bitchord.playback.StableSessionPlayer
 import com.metrolist.innertubex.extraction.StreamResolveException
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.TrackLog
@@ -41,6 +58,7 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.ChunkedDataSource
 import com.music.bitchord.playback.MusicOnlyPlayback
+import com.music.bitchord.playback.VersionChoiceStore
 import com.music.bitchord.playback.toSong
 import com.music.bitchord.ui.rememberIsForeground
 import kotlinx.coroutines.CancellationException
@@ -77,6 +95,78 @@ import kotlin.math.roundToInt
  * the full player over the mini player, the landscape player over either — as
  * only one of them is ever on screen at a time.
  */
+/**
+ * Playback caps for the music-video picture, set once at process start by the
+ * TV app (see TvStartup) from the device's decoder capabilities. Left at
+ * their defaults on phones, where AUTO_HEIGHT and the stock load control are
+ * the tuned behaviour. Mirrors CanvasPlaybackLimits for canvas clips.
+ */
+object MusicVideoLimits {
+    /** Ceiling on Auto's opening height; null means AUTO_HEIGHT. */
+    @Volatile var autoHeightCap: Int? = null
+
+    @Volatile var maxVideoWidth: Int? = null
+    @Volatile var maxVideoHeight: Int? = null
+    @Volatile var maxVideoBitrate: Int? = null
+    @Volatile var maxVideoFrameRate: Int? = null
+    @Volatile var targetBufferBytes: Int = DefaultLoadControl.DEFAULT_TARGET_BUFFER_BYTES
+
+    /** Compact buffering, no display frame-rate switching, wider sync drift. */
+    @Volatile var useCompactBuffer: Boolean = false
+
+    /** Allow resolve/pre-buffer ahead of a surface claiming the picture. */
+    @Volatile var preloadEnabled: Boolean = false
+
+    /** Version swaps land at once instead of waiting out an alignment measure. */
+    @Volatile var skipAlignmentMeasure: Boolean = false
+
+    /** How long the usual picture ask gets before visionOS races it. */
+    @Volatile var visionOsDelayMs: Long = 2_000L
+
+    /** Preferred video MIME order (e.g. H.264 first on low/medium TV boxes). */
+    @Volatile var preferredVideoMimeTypes: List<String> = emptyList()
+
+    /** Bounded disk cache budget for TV video openings (0 disables). */
+    @Volatile var diskCacheBytes: Long = 0L
+
+    /** Initial/subsequent range chunk sizes for TV video fetching. */
+    @Volatile var initialChunkBytes: Long = 1L * 1024 * 1024
+    @Volatile var streamChunkBytes: Long = 1L * 1024 * 1024
+}
+
+@OptIn(UnstableApi::class)
+private object VideoDiskCache {
+    @Volatile private var cache: SimpleCache? = null
+    @Volatile private var initStarted = false
+
+    fun getIfReady(): SimpleCache? = cache
+
+    fun ensureAsync(context: Context) {
+        val bytes = MusicVideoLimits.diskCacheBytes
+        if (bytes <= 0L || initStarted || cache != null) return
+        synchronized(this) {
+            if (initStarted || cache != null) return
+            initStarted = true
+            val app = context.applicationContext
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching {
+                    val dir = File(app.cacheDir, "video_cache")
+                    SimpleCache(dir, LeastRecentlyUsedCacheEvictor(bytes), StandaloneDatabaseProvider(app))
+                }.onSuccess { cache = it }
+                    .onFailure { initStarted = false }
+            }
+        }
+    }
+
+    fun wrap(upstream: androidx.media3.datasource.DataSource.Factory): androidx.media3.datasource.DataSource.Factory {
+        val active = cache ?: return upstream
+        return CacheDataSource.Factory()
+            .setCache(active)
+            .setUpstreamDataSourceFactory(upstream)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+}
+
 @OptIn(UnstableApi::class)
 object MusicVideoEngine {
 
@@ -95,6 +185,8 @@ object MusicVideoEngine {
 
     /** Bounded ranges, for the same reason as the audio — see [ChunkedDataSource]. */
     private const val CHUNK_BYTES = 1L * 1024 * 1024
+    private const val PREFETCH_HEAD_BYTES = 512L * 1024
+    private const val MAX_CACHED_STREAMS = 16
 
     /** A googlevideo URL lives about six hours; a resolved stream is reused well inside that. */
     private const val STREAM_TTL_MS = 60 * 60 * 1000L
@@ -103,12 +195,12 @@ object MusicVideoEngine {
 
     private var controller: Player? = null
     private var player: ExoPlayer? = null
-    private class Surface(val view: TextureView, val priority: Int)
+    private class SurfaceEntry(val view: View, val priority: Int)
 
-    private val surfaces = ArrayList<Surface>()
+    private val surfaces = ArrayList<SurfaceEntry>()
 
     /** The surface in front: the highest priority, the latest of equals. */
-    private fun top(): TextureView? = surfaces.lastOrNull { s -> surfaces.none { it.priority > s.priority } }?.view
+    private fun top(): View? = surfaces.lastOrNull { s -> surfaces.none { it.priority > s.priority } }?.view
 
     /** The video loaded (or loading) into [player]. */
     private var loadedId: String? = null
@@ -117,12 +209,14 @@ object MusicVideoEngine {
     private var releaseJob: Job? = null
     private var lastSeekAt = 0L
     private var seekStartedAt = 0L
+    private var inSyncStreak = 0
+    @Volatile private var lastExtractUsedVisionOs = false
 
     /** How far ahead of the audio a seek is aimed: what the last one took to land. */
     private var seekLeadMs = 250L
 
-    /** Resolved streams by video: the stream, the height it was asked at, and when. */
-    private val streams = LinkedHashMap<String, Triple<InnerTubeXResolver.VideoStream, Int, Long>>()
+    /** Resolved streams keyed by (videoId, heightCap). */
+    private val streams = LinkedHashMap<Pair<String, Int>, Pair<InnerTubeXResolver.VideoStream, Long>>()
 
     /**
      * Tracks with no picture to show, so a track change back to one doesn't ask
@@ -145,6 +239,7 @@ object MusicVideoEngine {
         scope.launch {
             InnerTubeXResolver.sessionGeneration.drop(1).collect {
                 noPicture.clear()
+                _unavailableVideoIds.value = emptySet()
                 streams.clear()
                 refused.clear()
                 refresh()
@@ -165,10 +260,15 @@ object MusicVideoEngine {
     /** The video whose frames are on screen now, once its first one has landed. */
     val shownVideoId: StateFlow<String?> = _shownVideoId.asStateFlow()
 
-    private val _frameOn = MutableStateFlow<TextureView?>(null)
+    private val _unavailableVideoIds = MutableStateFlow<Set<String>>(emptySet())
+
+    /** Videos confirmed to have no decodable picture in this session (e.g. static covers or failed streams). */
+    val unavailableVideoIds: StateFlow<Set<String>> = _unavailableVideoIds.asStateFlow()
+
+    private val _frameOn = MutableStateFlow<View?>(null)
 
     /** The surface the last frame was drawn to. */
-    internal val frameOn: StateFlow<TextureView?> = _frameOn.asStateFlow()
+    internal val frameOn: StateFlow<View?> = _frameOn.asStateFlow()
 
     private val _quality = MutableStateFlow(MusicVideoQualityUi())
 
@@ -236,7 +336,7 @@ object MusicVideoEngine {
         override fun onPlayerError(error: PlaybackException) {
             val id = loadedId ?: return
             TrackLog.w(TAG, "video: playback failed at ${loadedCap}p (${error.errorCodeName})", about = id)
-            streams.remove(id)
+            streams.remove(id to loadedCap)
             // googlevideo turned this client's URL away: the next client in
             // InnerTubeX's catalog gets a turn, as the audio's probe does.
             val profile = loadedProfile
@@ -256,6 +356,7 @@ object MusicVideoEngine {
                 return
             }
             noPicture += id
+            _unavailableVideoIds.value = noPicture.toSet()
             unload()
         }
     }
@@ -271,15 +372,16 @@ object MusicVideoEngine {
     }
 
     /**
-     * Puts the picture on [view] until the returned release is called, unless
-     * a surface of higher [priority] holds it — the full player's outranks the
-     * mini player's, whichever was mounted last. Main thread.
+     * Puts the picture on [view] ([SurfaceView] or [TextureView]) until the
+     * returned release is called, unless a surface of higher [priority] holds
+     * it — the full player's outranks the mini player's. Main thread.
      */
-    internal fun claim(view: TextureView, priority: Int): () -> Unit {
+    internal fun claim(view: View, priority: Int): () -> Unit {
         releaseJob?.cancel()
         surfaces.removeAll { it.view === view }
-        surfaces += Surface(view, priority)
+        surfaces += SurfaceEntry(view, priority)
         val app = view.context.applicationContext
+        if (MusicVideoLimits.useCompactBuffer) VideoDiskCache.ensureAsync(app)
         if (prefs == null) {
             prefs = app.getSharedPreferences("music_video", Context.MODE_PRIVATE).also { stored ->
                 val held = stored.getInt(KEY_QUALITY, 0).takeIf { it > 0 }
@@ -289,7 +391,7 @@ object MusicVideoEngine {
         val exo = ensurePlayer(app)
         if (top() === view) {
             _frameOn.value = null
-            exo.setVideoTextureView(view)
+            attachSurface(exo, view)
             repaint()
         }
         refresh()
@@ -300,10 +402,10 @@ object MusicVideoEngine {
             if (_frameOn.value === view) _frameOn.value = null
             val next = top()
             if (next != null) {
-                exo.setVideoTextureView(next)
+                attachSurface(exo, next)
                 repaint()
             } else {
-                exo.clearVideoTextureView(view)
+                clearSurface(exo, view)
                 releaseJob = scope.launch {
                     delay(RELEASE_GRACE_MS)
                     if (surfaces.isEmpty()) unload()
@@ -312,12 +414,74 @@ object MusicVideoEngine {
         }
     }
 
+    private fun attachSurface(exo: ExoPlayer, view: View) {
+        when (view) {
+            is SurfaceView -> exo.setVideoSurfaceView(view)
+            is TextureView -> exo.setVideoTextureView(view)
+        }
+    }
+
+    private fun clearSurface(exo: ExoPlayer, view: View) {
+        when (view) {
+            is SurfaceView -> exo.clearVideoSurfaceView(view)
+            is TextureView -> exo.clearVideoTextureView(view)
+        }
+    }
+
     private fun ensurePlayer(context: Context): ExoPlayer = player ?: ExoPlayer.Builder(context)
+        .apply {
+            if (MusicVideoLimits.useCompactBuffer) {
+                val renderersFactory = DefaultRenderersFactory(context)
+                    .setEnableDecoderFallback(true)
+                    .setAllowedVideoJoiningTimeMs(0L)
+                    .apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            forceEnableMediaCodecAsynchronousQueueing()
+                        }
+                    }
+                setRenderersFactory(renderersFactory)
+                setTrackSelector(
+                    DefaultTrackSelector(context).apply {
+                        setParameters(
+                            buildUponParameters().setExceedRendererCapabilitiesIfNecessary(false),
+                        )
+                    },
+                )
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                // Fast first frame (~250ms buffer), short back buffer, and no
+                // display mode/frame-rate switch for a picture following audio.
+                setLoadControl(
+                    DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(
+                            /* minBufferMs = */ 4_000,
+                            /* maxBufferMs = */ 15_000,
+                            /* bufferForPlaybackMs = */ 250,
+                            /* bufferForPlaybackAfterRebufferMs = */ 750,
+                        )
+                        .setBackBuffer(2_000, false)
+                        .setTargetBufferBytes(MusicVideoLimits.targetBufferBytes)
+                        .setPrioritizeTimeOverSizeThresholds(true)
+                        .build(),
+                )
+                setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
+            }
+        }
         .build()
         .apply {
             volume = 0f
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                .apply {
+                    val maxW = MusicVideoLimits.maxVideoWidth
+                    val maxH = MusicVideoLimits.maxVideoHeight
+                    if (maxW != null && maxH != null) setMaxVideoSize(maxW, maxH)
+                    MusicVideoLimits.maxVideoBitrate?.let(::setMaxVideoBitrate)
+                    MusicVideoLimits.maxVideoFrameRate?.let(::setMaxVideoFrameRate)
+                    val preferred = MusicVideoLimits.preferredVideoMimeTypes
+                    if (preferred.isNotEmpty()) {
+                        setPreferredVideoMimeTypes(*preferred.toTypedArray())
+                    }
+                }
                 .build()
             addListener(playerListener)
         }
@@ -342,6 +506,19 @@ object MusicVideoEngine {
     private fun refresh() {
         val song = if (surfaces.isEmpty()) null else wanted()
         if (song == null) {
+            // Switched to the audio counterpart of the loaded picture: keep
+            // the paused decoder prepared so switching back is a seek inside
+            // the buffer, not a resolve + prepare from cold. A move to any
+            // other track still drops it now.
+            val currentId = controller?.currentMediaItem?.mediaId
+            val keepForSwitchBack = loadedId != null && currentId != null &&
+                VersionChoiceStore.counterpartOf(currentId)?.videoId == loadedId
+            if (keepForSwitchBack) {
+                syncJob?.cancel()
+                syncJob = null
+                player?.playWhenReady = false
+                return
+            }
             // The picture is kept through the grace period after its last
             // surface goes; a track change to one with none drops it now.
             if (surfaces.isNotEmpty() || wanted()?.videoId != loadedId) unload()
@@ -365,17 +542,130 @@ object MusicVideoEngine {
         }?.apply()
         _quality.value = _quality.value.copy(held = height)
         val id = loadedId ?: return
-        streams.remove(id)
+        streams.entries.removeAll { it.key.first == id }
         stepDown.remove(id)
         load(id)
+    }
+
+    /**
+     * Resolves [videoId]'s stream URL and optionally prefetches its first 512 KB
+     * into [VideoDiskCache] when idle — never touching or unloading [player].
+     */
+    fun warmUrl(videoId: String, context: Context? = null) {
+        if (!MusicVideoLimits.preloadEnabled) return
+        if (videoId.isBlank() || videoId in noPicture) return
+        if (context != null && MusicVideoLimits.useCompactBuffer) {
+            VideoDiskCache.ensureAsync(context)
+        }
+        resolveOnly(videoId)
+    }
+
+    /**
+     * Resolves [videoId]'s stream URL and, when no picture is on screen and
+     * [loadedId] is not the currently playing track, pre-buffers it paused —
+     * so a later surface claim seeks inside an already-buffered range instead
+     * of starting from a cold resolve. Main thread.
+     */
+    fun preload(videoId: String, startPositionMs: Long? = null, context: Context? = null) {
+        if (!MusicVideoLimits.preloadEnabled) return
+        if (videoId.isBlank() || videoId in noPicture || videoId == loadedId) return
+        if (context != null && MusicVideoLimits.useCompactBuffer) {
+            VideoDiskCache.ensureAsync(context)
+        }
+        val currentId = controller?.currentMediaItem?.mediaId
+        val protectingCurrent = loadedId != null && loadedId == currentId
+        if ((_shownVideoId.value != null && surfaces.isNotEmpty()) || protectingCurrent) {
+            resolveOnly(videoId)
+            return
+        }
+        // Before the first surface claim there is no player to prepare into;
+        // a caller with a context creates it now so pre-buffering is real.
+        if (context != null) ensurePlayer(context)
+        load(videoId, startPositionMs = startPositionMs, prepareOnly = true)
+    }
+
+    private var resolveOnlyJob: Job? = null
+    private var resolveOnlyId: String? = null
+    private var prefetchJob: Job? = null
+
+    /** URL-only preload (+ optional 512 KB disk cache head when idle), without touching the showing player. */
+    private fun resolveOnly(videoId: String) {
+        val cap = capFor(videoId)
+        val cached = cachedStream(videoId, cap)
+        if (cached != null) {
+            prefetchHeadIfIdle(videoId, cap, cached)
+            return
+        }
+        if (resolveOnlyJob?.isActive == true && resolveOnlyId == videoId) return
+        resolveOnlyId = videoId
+        resolveOnlyJob = scope.launch {
+            try {
+                resolve(videoId, cap)?.also { stream ->
+                    putCachedStream(videoId, cap, stream)
+                    prefetchHeadIfIdle(videoId, cap, stream)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                TrackLog.d(TAG, "video preload resolve failed: ${e.message}", about = videoId)
+            }
+        }
+    }
+
+    private fun prefetchHeadIfIdle(
+        videoId: String,
+        cap: Int,
+        stream: InnerTubeXResolver.VideoStream,
+    ) {
+        if (!MusicVideoLimits.useCompactBuffer) return
+        val cache = VideoDiskCache.getIfReady() ?: return
+        // Avoid competing for bandwidth while a video is actively buffering on screen.
+        if (surfaces.isNotEmpty() && player?.playbackState == Player.STATE_BUFFERING) return
+        val key = "$videoId:$cap"
+        if (cache.getCachedBytes(key, 0L, PREFETCH_HEAD_BYTES) >= PREFETCH_HEAD_BYTES / 2) return
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch(Dispatchers.IO) {
+            runCatching {
+                val upstream = OkHttpDataSource.Factory(Http.client)
+                    .setDefaultRequestProperties(stream.headers)
+                val dataSource = CacheDataSource.Factory()
+                    .setCache(cache)
+                    .setUpstreamDataSourceFactory(
+                        ChunkedDataSource.Factory(
+                            upstream,
+                            MusicVideoLimits.streamChunkBytes,
+                            MusicVideoLimits.initialChunkBytes,
+                        ),
+                    )
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .createDataSource()
+                val spec = DataSpec.Builder()
+                    .setUri(Uri.parse(stream.url))
+                    .setPosition(0L)
+                    .setLength(PREFETCH_HEAD_BYTES)
+                    .setKey(key)
+                    .build()
+                CacheWriter(dataSource, spec, null, null).cache()
+            }
+        }
+    }
+
+    private fun putCachedStream(videoId: String, cap: Int, stream: InnerTubeXResolver.VideoStream) {
+        val key = videoId to cap
+        streams.remove(key)
+        streams[key] = stream to System.currentTimeMillis()
+        while (streams.size > MAX_CACHED_STREAMS) streams.remove(streams.keys.first())
     }
 
     /** The height asked for: the held one, else what Auto opens at for this connection. */
     private fun capFor(videoId: String): Int {
         val metered = AppSettings.meteredConnection.value == true
-        val auto = if (metered) METERED_HEIGHT else AUTO_HEIGHT
+        val tierCap = MusicVideoLimits.autoHeightCap
+        val auto = (if (metered) METERED_HEIGHT else AUTO_HEIGHT).let { base ->
+            if (tierCap != null) minOf(base, tierCap) else base
+        }
         val held = _quality.value.held ?: return auto
-        return if (videoId in stepDown) minOf(held, AUTO_HEIGHT) else held
+        return if (videoId in stepDown) minOf(held, AUTO_HEIGHT, tierCap ?: Int.MAX_VALUE) else held
     }
 
     /** A refusal from googlevideo itself, as opposed to a decoder or network failure. */
@@ -434,13 +724,21 @@ object MusicVideoEngine {
         if (skip.any { it.startsWith(InnerTubeXResolver.VISIONOS_CLIENT) }) {
             return@coroutineScope usual.await().getOrThrow()
         }
-        val early = withTimeoutOrNull(VISIONOS_DELAY_MS) { usual.await() }
+        val delayMs = if (Innertube.cookie.isNullOrBlank() || lastExtractUsedVisionOs) {
+            0L
+        } else {
+            MusicVideoLimits.visionOsDelayMs
+        }
+        val early = if (delayMs <= 0L) null else withTimeoutOrNull(delayMs) { usual.await() }
         // Found, or found there is none: either way the usual answer stands.
-        if (early?.isSuccess == true) return@coroutineScope early.getOrThrow()
+        if (early?.isSuccess == true) {
+            lastExtractUsedVisionOs = false
+            return@coroutineScope early.getOrThrow()
+        }
 
         TrackLog.d(
             TAG,
-            if (early == null) "video: nothing after ${VISIONOS_DELAY_MS}ms; asking visionOS alongside"
+            if (early == null) "video: racing visionOS (delay=${delayMs}ms)"
             else "video: usual clients failed; asking visionOS",
             about = videoId,
         )
@@ -461,6 +759,7 @@ object MusicVideoEngine {
             val result = usual.await()
             if (result.isSuccess) {
                 vision.cancel()
+                lastExtractUsedVisionOs = false
                 return@coroutineScope result.getOrThrow()
             }
         }
@@ -468,10 +767,12 @@ object MusicVideoEngine {
         val found = vision.await().getOrNull()
         if (found != null) {
             usual.cancel()
+            lastExtractUsedVisionOs = true
             TrackLog.d(TAG, "video: visionOS found the picture", about = videoId)
             return@coroutineScope found
         }
         // visionOS had nothing: the usual ask's answer is the one to act on.
+        lastExtractUsedVisionOs = false
         usual.await().getOrThrow()
     }
 
@@ -505,15 +806,27 @@ object MusicVideoEngine {
         }?.also { ageGated += videoId }
     }
 
-    private fun load(videoId: String) {
-        unload()
+    private fun load(videoId: String, startPositionMs: Long? = null, prepareOnly: Boolean = false) {
+        // Cancel in-flight jobs without calling player.stop()/clearMediaItems(),
+        // so ExoPlayer can reuse its warm MediaCodec when loading the next video.
+        loadJob?.cancel()
+        loadJob = null
+        syncJob?.cancel()
+        syncJob = null
+        prefetchJob?.cancel()
+        prefetchJob = null
+        inSyncStreak = 0
         loadedId = videoId
+        loadedProfile = null
+        _shownVideoId.value = null
+        _frameOn.value = null
+        _quality.value = _quality.value.copy(heights = emptyList(), activeHeight = null)
         val cap = capFor(videoId)
         loadedCap = cap
         loadJob = scope.launch {
             val stream = try {
                 cachedStream(videoId, cap)
-                    ?: resolve(videoId, cap)?.also { streams[videoId] = Triple(it, cap, System.currentTimeMillis()) }
+                    ?: resolve(videoId, cap)?.also { putCachedStream(videoId, cap, it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: StreamResolveException) {
@@ -533,7 +846,10 @@ object MusicVideoEngine {
                 // Settled until something changes it: the age gate by a sign-in
                 // (which clears [noPicture]), the rest not at all. A network
                 // failure is asked again on the next surface or track change.
-                if (e.reason != StreamResolveException.Reason.NETWORK) noPicture += videoId
+                if (e.reason != StreamResolveException.Reason.NETWORK) {
+                    noPicture += videoId
+                    _unavailableVideoIds.value = noPicture.toSet()
+                }
                 return@launch
             } catch (e: Exception) {
                 // Not remembered as pictureless: the next surface or track
@@ -546,31 +862,60 @@ object MusicVideoEngine {
             // A catalogue track's "video" is its cover held still; nothing to show.
             if (stream == null || stream.aspect < MIN_VIDEO_ASPECT) {
                 noPicture += videoId
+                _unavailableVideoIds.value = noPicture.toSet()
                 loadedId = null
                 return@launch
             }
             val exo = player ?: return@launch
             val upstream = OkHttpDataSource.Factory(Http.client)
                 .setDefaultRequestProperties(stream.headers)
-            val source = ProgressiveMediaSource.Factory(ChunkedDataSource.Factory(upstream, CHUNK_BYTES))
-                .createMediaSource(MediaItem.fromUri(stream.url))
+            val chunked = if (MusicVideoLimits.useCompactBuffer) {
+                VideoDiskCache.wrap(
+                    ChunkedDataSource.Factory(
+                        upstream,
+                        MusicVideoLimits.streamChunkBytes,
+                        MusicVideoLimits.initialChunkBytes,
+                    ),
+                )
+            } else {
+                ChunkedDataSource.Factory(upstream, CHUNK_BYTES)
+            }
+            val item = MediaItem.Builder()
+                .setUri(stream.url)
+                .setCustomCacheKey("$videoId:$cap")
+                .build()
+            val source = ProgressiveMediaSource.Factory(chunked).createMediaSource(item)
             if (stream.aspect > 0f) _aspect.value = stream.aspect
             _quality.value = _quality.value.copy(heights = stream.heights, activeHeight = stream.height)
             loadedProfile = stream.profileId
-            val start = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
-            exo.setMediaSource(source, start + seekLeadMs)
-            exo.playWhenReady = controller?.isPlaying == true
+            // Exactly at the audio, not ahead of it: the lead offset is for
+            // drift seeks still landing, and on a cold load it only bought a
+            // guaranteed correcting seek right behind the first frame.
+            val ctl = controller
+            val liveAudioPos = StableSessionPlayer.running?.currentPosition ?: ctl?.currentPosition
+            val start = startPositionMs?.coerceAtLeast(0L)
+                ?: if (ctl?.currentMediaItem?.mediaId == videoId) {
+                    (liveAudioPos ?: 0L).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+            exo.setMediaSource(source, start)
+            exo.playWhenReady = !prepareOnly && ctl?.isPlaying == true &&
+                ctl.currentMediaItem?.mediaId == videoId
             exo.prepare()
             lastSeekAt = System.currentTimeMillis()
             seekStartedAt = lastSeekAt
-            startSync()
+            // A pre-buffered picture has no surface and nobody following its
+            // clock yet; the sync loop starts when one claims it (refresh).
+            if (!prepareOnly) startSync()
         }
     }
 
     private fun cachedStream(videoId: String, cap: Int): InnerTubeXResolver.VideoStream? {
-        val (stream, askedFor, at) = streams[videoId] ?: return null
-        if (askedFor != cap || System.currentTimeMillis() - at > STREAM_TTL_MS) {
-            streams.remove(videoId)
+        val key = videoId to cap
+        val (stream, at) = streams[key] ?: return null
+        if (System.currentTimeMillis() - at > STREAM_TTL_MS) {
+            streams.remove(key)
             return null
         }
         return stream
@@ -581,6 +926,9 @@ object MusicVideoEngine {
         loadJob = null
         syncJob?.cancel()
         syncJob = null
+        prefetchJob?.cancel()
+        prefetchJob = null
+        inSyncStreak = 0
         loadedId = null
         loadedProfile = null
         _shownVideoId.value = null
@@ -590,15 +938,16 @@ object MusicVideoEngine {
             it.stop()
             it.clearMediaItems()
         }
-        while (streams.size > 8) streams.remove(streams.keys.first())
+        while (streams.size > MAX_CACHED_STREAMS) streams.remove(streams.keys.first())
     }
 
     private fun startSync() {
         if (syncJob?.isActive == true) return
+        inSyncStreak = 0
         syncJob = scope.launch {
             while (isActive) {
                 sync()
-                delay(SYNC_EVERY_MS)
+                delay(if (inSyncStreak >= 4) 500L else SYNC_EVERY_MS)
             }
         }
     }
@@ -609,9 +958,10 @@ object MusicVideoEngine {
         val exo = player ?: return
         if (loadedId == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) return
         val speed = audio.playbackParameters.speed
-        val audioPos = audio.currentPosition
+        val audioPos = StableSessionPlayer.running?.currentPosition ?: audio.currentPosition
         val now = System.currentTimeMillis()
         if (!audio.isPlaying) {
+            inSyncStreak = 0
             exo.playWhenReady = false
             setSpeed(exo, speed)
             // Paused: the exact frame, so a scrub shows where it lands.
@@ -619,11 +969,24 @@ object MusicVideoEngine {
             return
         }
         exo.playWhenReady = true
-        if (exo.playbackState == Player.STATE_BUFFERING) return
-        val drift = exo.currentPosition - audioPos
-        if (abs(drift) > SEEK_DRIFT_MS) {
-            if (now - lastSeekAt > SEEK_COOLDOWN_MS) seek(exo, audioPos + seekLeadMs)
+        if (exo.playbackState == Player.STATE_BUFFERING) {
+            inSyncStreak = 0
             return
+        }
+        val drift = exo.currentPosition - audioPos
+        // Compact (TV) decoders pay seconds per seek to a keyframe off a slow
+        // network/storage; tolerate more drift and seek less often there.
+        val driftLimit = if (MusicVideoLimits.useCompactBuffer) 800L else SEEK_DRIFT_MS
+        val cooldown = if (MusicVideoLimits.useCompactBuffer) 2_500L else SEEK_COOLDOWN_MS
+        if (abs(drift) > driftLimit) {
+            inSyncStreak = 0
+            if (now - lastSeekAt > cooldown) seek(exo, audioPos + seekLeadMs)
+            return
+        }
+        if (abs(drift) < 40L) {
+            inSyncStreak++
+        } else {
+            inSyncStreak = 0
         }
         // Catch up (or wait) over about a second, rather than jumping.
         val nudge = if (abs(drift) > IGNORE_DRIFT_MS) (-drift / 1000f).coerceIn(-0.1f, 0.1f) else 0f
@@ -701,9 +1064,13 @@ internal fun AndroidMusicVideo(
     modifier: Modifier,
     /** Which surface wins when two are mounted: the full player's, over the mini player's. */
     priority: Int = 1,
+    /** Use hardware overlay [SurfaceView] (recommended for fullscreen TV playback). */
+    useSurfaceView: Boolean = false,
+    /** Reveal first frame immediately with zero fade animation (low-tier TV). */
+    instantReveal: Boolean = false,
 ) {
     val foreground = rememberIsForeground()
-    var view by remember { mutableStateOf<TextureView?>(null) }
+    var view by remember(useSurfaceView) { mutableStateOf<View?>(null) }
     DisposableEffect(view, foreground, priority) {
         val target = view
         val release = if (target != null && foreground) MusicVideoEngine.claim(target, priority) else null
@@ -727,26 +1094,46 @@ internal fun AndroidMusicVideo(
 
     val alpha by animateFloatAsState(
         targetValue = if (rendered) 1f else 0f,
-        animationSpec = tween(durationMillis = 320),
+        animationSpec = if (instantReveal || useSurfaceView) {
+            androidx.compose.animation.core.snap()
+        } else {
+            tween(durationMillis = 320)
+        },
         label = "musicVideoAlpha",
     )
 
     Box(modifier.clipToBounds(), contentAlignment = Alignment.Center) {
         AndroidView(
             factory = { context ->
-                TextureView(context).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    // Blend rather than punch a hole: the still art stays
-                    // visible underneath for the length of the fade.
-                    isOpaque = false
-                    this.alpha = 0f
-                    view = this
+                if (useSurfaceView) {
+                    SurfaceView(context).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        view = this
+                    }
+                } else {
+                    TextureView(context).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        // Blend rather than punch a hole: the still art stays
+                        // visible underneath for the length of the fade.
+                        isOpaque = false
+                        this.alpha = 0f
+                        view = this
+                    }
                 }
             },
-            update = { it.alpha = alpha },
+            update = { v ->
+                if (v is TextureView) {
+                    val opaque = rendered && alpha >= 0.999f
+                    if (v.isOpaque != opaque) v.isOpaque = opaque
+                    v.alpha = alpha
+                }
+            },
             onRelease = { if (view === it) view = null },
             // The picture at its own shape: letterboxed into the bounds, or
             // overflowing them and cropped by the clip above.

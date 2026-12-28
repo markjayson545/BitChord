@@ -9,17 +9,26 @@ import kotlinx.serialization.json.JsonPrimitive
 /** Turns the wire formats used by the smaller providers into BitChord lyrics. */
 object ProviderLyrics {
 
-    fun parse(raw: String): List<LyricLine>? {
+    data class Parsed(val lines: List<LyricLine>, val bodyDurationMs: Long? = null)
+
+    fun parse(raw: String): List<LyricLine>? = parseDocument(raw)?.lines
+
+    fun parseDocument(raw: String): Parsed? {
         val content = unescapeTtml(unwrap(raw) ?: return null)
-        val lines = when {
+        val parsed = when {
             content.contains(Regex("""<tt(?:\s|>)""", RegexOption.IGNORE_CASE)) ||
-                content.contains("http://www.w3.org/ns/ttml", ignoreCase = true) -> TtmlLyrics.parse(content)
-            KaraokeLrc.looksLike(content) -> KaraokeLrc.parse(content)
-            content.trimStart().startsWith("<") -> emptyList()
-            else -> EnhancedLrc.parse(content).ifEmpty { LrcLib.parseLrc(content) }
-                .ifEmpty { plain(content) }
+                content.contains("http://www.w3.org/ns/ttml", ignoreCase = true) -> {
+                val doc = TtmlLyrics.parseDocument(content)
+                Parsed(doc.lines, doc.bodyDurationMs)
+            }
+            KaraokeLrc.looksLike(content) -> Parsed(KaraokeLrc.parse(content))
+            content.trimStart().startsWith("<") -> Parsed(emptyList())
+            else -> Parsed(
+                EnhancedLrc.parse(content).ifEmpty { LrcLib.parseLrc(content) }
+                    .ifEmpty { plain(content) },
+            )
         }
-        return lines.takeIf { found -> found.any { it.text.isNotBlank() } }
+        return parsed.takeIf { found -> found.lines.any { it.text.isNotBlank() } }
     }
 
     private fun plain(content: String): List<LyricLine> {

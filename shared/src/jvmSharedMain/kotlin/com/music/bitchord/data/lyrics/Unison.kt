@@ -30,41 +30,73 @@ object Unison {
     private const val BASE = "https://unison.boidu.dev/lyrics"
 
     suspend fun lyrics(
+        query: LyricsQuery,
+        videoId: String = "",
+    ): List<LyricLine>? = withContext(Dispatchers.IO) {
+        for ((variantTitle, variantArtist) in query.queryVariants()) {
+            val url = BASE.toHttpUrl().newBuilder()
+                .addQueryParameter("song", variantTitle)
+                .addQueryParameter("artist", variantArtist)
+                .apply {
+                    if (!query.album.isNullOrBlank()) addQueryParameter("album", query.album)
+                    val seconds = query.durationMs / 1000
+                    if (seconds > 0) addQueryParameter("duration", seconds.toString())
+                }
+                .build()
+
+            val body = lyricsGet(url.toString()) ?: continue
+            val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
+                ?: continue
+            if (response.success != true) continue
+            val entry = response.data ?: continue
+            if (!matchesEntry(entry, query, videoId)) continue
+            val parsed = parsedOf(entry) ?: continue
+            if (!LyricsMatch.matchesBodyDuration(parsed.bodyDurationMs, query.durationMs)) continue
+            if (!LyricsMatch.matchesLyricSpan(parsed.lines, query.durationMs)) continue
+            return@withContext parsed.lines
+        }
+        null
+    }
+
+    suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
-    ): List<LyricLine>? = withContext(Dispatchers.IO) {
-        val url = BASE.toHttpUrl().newBuilder()
-            .addQueryParameter("song", title)
-            .addQueryParameter("artist", artist)
-            .apply {
-                if (!album.isNullOrBlank()) addQueryParameter("album", album)
-                val seconds = durationMs / 1000
-                if (seconds > 0) addQueryParameter("duration", seconds.toString())
-            }
-            .build()
+    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, album, durationMs))
 
-        val body = lyricsGet(url.toString()) ?: return@withContext null
-        val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
-            ?: return@withContext null
-        if (response.success != true) return@withContext null
-        linesOf(response.data ?: return@withContext null)
+    internal fun matchesEntry(entry: Entry, query: LyricsQuery, videoId: String = ""): Boolean {
+        if (videoId.isNotBlank() && entry.videoId == videoId) return true
+        val song = entry.song?.takeIf { it.isNotBlank() } ?: return false
+        return LyricsMatch.matches(
+            cand = LyricsMatch.Candidate(
+                title = song,
+                artist = entry.artist,
+                album = entry.album,
+            ),
+            query = query,
+            durationToleranceSec = 6.0,
+        )
     }
 
     /** The three shapes, told apart by what the entry says it is. */
-    fun linesOf(data: Entry): List<LyricLine>? {
+    fun linesOf(data: Entry): List<LyricLine>? = parsedOf(data)?.lines
+
+    private fun parsedOf(data: Entry): TtmlLyrics.Parsed? {
         val text = data.lyrics?.takeIf { it.isNotBlank() } ?: return null
-        val lines = when {
-            data.format.equals(TTML, ignoreCase = true) -> TtmlLyrics.parse(text)
-            data.syncType.equals(PLAIN, ignoreCase = true) -> plain(text)
+        val parsed = when {
+            data.format.equals(TTML, ignoreCase = true) -> TtmlLyrics.parseDocument(text)
+            data.syncType.equals(PLAIN, ignoreCase = true) -> TtmlLyrics.Parsed(plain(text), null)
             // Word stamps first: the format field says only "lrc", and an
             // enhanced file is still one. [EnhancedLrc] comes back empty when
             // there are no word stamps in it, which is the signal to fall
             // through rather than a failure.
-            else -> EnhancedLrc.parse(text).takeIf { it.isNotEmpty() } ?: LrcLib.parseLrc(text)
+            else -> TtmlLyrics.Parsed(
+                EnhancedLrc.parse(text).takeIf { it.isNotEmpty() } ?: LrcLib.parseLrc(text),
+                null,
+            )
         }
-        return lines.takeIf { it.isNotEmpty() }
+        return parsed.takeIf { it.lines.isNotEmpty() }
     }
 
     /**
@@ -89,6 +121,7 @@ object Unison {
 
     @Serializable
     data class Entry(
+        val videoId: String? = null,
         val song: String? = null,
         val artist: String? = null,
         val album: String? = null,

@@ -1138,6 +1138,7 @@ private fun rememberLockScreenLyrics(song: Song, durationMs: Long): LockLyrics {
                         sources = AppSettings.lyricsSources.value,
                         order = AppSettings.lyricsSourceOrder.value,
                         prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
+                        isVideo = song.isVideo,
                     )
                 }.getOrNull()
         }

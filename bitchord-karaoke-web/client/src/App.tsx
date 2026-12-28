@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import { Compass, ListMusic, Mic2, Search, User, Users } from 'lucide-react';
 import {
@@ -15,10 +15,7 @@ import { DiscoverTab } from './components/DiscoverTab';
 import { GuestNameGate } from './components/GuestNameGate';
 import { GuestNameModal } from './components/GuestNameModal';
 import { MiniNowPlaying } from './components/MiniNowPlaying';
-import { NowPlayingModal, type NowPlayingModalMode } from './components/NowPlayingModal';
-import { QueueTab } from './components/QueueTab';
-import { SearchTab } from './components/SearchTab';
-import { SongPreviewSheet } from './components/SongPreviewSheet';
+import type { NowPlayingModalMode } from './components/NowPlayingModal';
 import { useTvState } from './hooks/useTvState';
 import { evaluateTrackLimits } from './playLimits';
 import type {
@@ -29,6 +26,48 @@ import type {
 } from './types';
 
 type TabId = 'discover' | 'search' | 'queue';
+
+// Secondary tabs and modals load on demand instead of bloating the initial
+// bundle every guest phone has to download and parse before first paint.
+const loadSearchTab = () => import('./components/SearchTab');
+const loadQueueTab = () => import('./components/QueueTab');
+const loadNowPlayingModal = () => import('./components/NowPlayingModal');
+const loadSongPreviewSheet = () => import('./components/SongPreviewSheet');
+const SearchTab = lazy(() => loadSearchTab().then((m) => ({ default: m.SearchTab })));
+const QueueTab = lazy(() => loadQueueTab().then((m) => ({ default: m.QueueTab })));
+const NowPlayingModal = lazy(() =>
+  loadNowPlayingModal().then((m) => ({ default: m.NowPlayingModal })),
+);
+const SongPreviewSheet = lazy(() =>
+  loadSongPreviewSheet().then((m) => ({ default: m.SongPreviewSheet })),
+);
+
+const SUGGESTIONS_CACHE_KEY = 'bitchord_suggestions_cache_v1';
+const SUGGESTIONS_CACHE_MAX_AGE_MS = 10 * 60_000;
+
+function readCachedSuggestions(guestId: string): SuggestionsResponse | null {
+  try {
+    const raw = sessionStorage.getItem(SUGGESTIONS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { guestId?: string; savedAt?: number; data?: SuggestionsResponse };
+    if (parsed.guestId !== guestId || !parsed.data || !Array.isArray(parsed.data.shelves)) return null;
+    if (!parsed.savedAt || Date.now() - parsed.savedAt > SUGGESTIONS_CACHE_MAX_AGE_MS) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedSuggestions(guestId: string, data: SuggestionsResponse): void {
+  try {
+    sessionStorage.setItem(
+      SUGGESTIONS_CACHE_KEY,
+      JSON.stringify({ guestId, savedAt: Date.now(), data }),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function readStoredGuestName(): string {
   try {
@@ -41,8 +80,17 @@ function readStoredGuestName(): string {
 
 export default function App() {
   const tvState = useTvState();
+  const tvStateRef = useRef(tvState);
+  tvStateRef.current = tvState;
   const [tab, setTab] = useState<TabId>('discover');
-  const [suggestions, setSuggestions] = useState<SuggestionsResponse | null>(null);
+  const [suggestions, setSuggestions] = useState<SuggestionsResponse | null>(() =>
+    readCachedSuggestions(getGuestId()),
+  );
+  const suggestionsRef = useRef(suggestions);
+  suggestionsRef.current = suggestions;
+  const suggestionsAbortRef = useRef<AbortController | null>(null);
+  const suggestionsRequestRef = useRef(0);
+  const liveLyricsAttemptRef = useRef<string | null>(null);
   const [suggestLoading, setSuggestLoading] = useState(false);
   const [liveLyrics, setLiveLyrics] = useState<LyricsResultDto>({ syncType: 'none', lines: [] });
   const [liveLyricsLoading, setLiveLyricsLoading] = useState(false);
@@ -88,14 +136,45 @@ export default function App() {
   }, []);
 
   const loadSuggestions = useCallback(async () => {
+    suggestionsAbortRef.current?.abort();
+    const controller = new AbortController();
+    suggestionsAbortRef.current = controller;
+    const requestId = ++suggestionsRequestRef.current;
     setSuggestLoading(true);
     try {
-      const data = await fetchSuggestions();
-      setSuggestions(data);
+      // Core shelves first (fast, cache-friendly), radio-based lists after.
+      const core = await fetchSuggestions('core', controller.signal);
+      if (requestId !== suggestionsRequestRef.current) return;
+      const prev = suggestionsRef.current;
+      const mergedCore: SuggestionsResponse = prev
+        ? {
+            ...core,
+            forYou: prev.forYou,
+            queueSuggestions: prev.queueSuggestions,
+            relatedNowPlaying: prev.relatedNowPlaying,
+          }
+        : core;
+      setSuggestions(mergedCore);
+      writeCachedSuggestions(getGuestId(), mergedCore);
+      setSuggestLoading(false);
+      try {
+        const radio = await fetchSuggestions('radio', controller.signal);
+        if (requestId !== suggestionsRequestRef.current) return;
+        const merged: SuggestionsResponse = {
+          ...(suggestionsRef.current ?? mergedCore),
+          forYou: radio.forYou,
+          queueSuggestions: radio.queueSuggestions,
+          relatedNowPlaying: radio.relatedNowPlaying,
+        };
+        setSuggestions(merged);
+        writeCachedSuggestions(getGuestId(), merged);
+      } catch {
+        // Keep the core shelves visible if the radio lists fail.
+      }
     } catch {
       // Keep prior suggestions visible.
     } finally {
-      setSuggestLoading(false);
+      if (requestId === suggestionsRequestRef.current) setSuggestLoading(false);
     }
   }, []);
 
@@ -104,12 +183,15 @@ export default function App() {
     (tvState.nowPlaying?.durationMs ?? (tvState.durationMs > 0 ? tvState.durationMs : 0)) / 1000,
   );
 
-  // Load initial suggestions and refresh gently when TV track or guest session changes.
+  const preferMusicOnly = tvState.preferMusicOnly ?? true;
+
+  // Load initial suggestions and refresh gently when TV track, session, or music-only changes.
   useEffect(() => {
     loadSuggestions();
-  }, [currentVideoId, myGuestId, loadSuggestions]);
+  }, [currentVideoId, myGuestId, preferMusicOnly, loadSuggestions]);
 
-  // Fetch synced lyrics whenever TV switches songs or reports duration.
+  // Fetch synced lyrics only while the Now Playing modal is open; fetching
+  // on every song change wasted bandwidth/CPU when nobody viewed lyrics.
   useEffect(() => {
     const track = tvState.nowPlaying;
     if (!track) {
@@ -117,7 +199,12 @@ export default function App() {
       setLiveLyricsLoading(false);
       return;
     }
+    if (!nowPlayingOpen) {
+      setLiveLyricsLoading(false);
+      return;
+    }
     let active = true;
+    const controller = new AbortController();
     setLiveLyricsLoading(true);
     const enrichedTrack: TrackDto = {
       ...track,
@@ -128,7 +215,7 @@ export default function App() {
             ? tvState.durationMs
             : undefined,
     };
-    fetchLyrics(enrichedTrack)
+    fetchLyrics(enrichedTrack, controller.signal)
       .then((res) => {
         if (active) setLiveLyrics(res);
       })
@@ -136,23 +223,35 @@ export default function App() {
         if (active) setLiveLyrics({ syncType: 'none', lines: [] });
       })
       .finally(() => {
-        if (active) setLiveLyricsLoading(false);
+        if (active) {
+          liveLyricsAttemptRef.current = track.videoId;
+          setLiveLyricsLoading(false);
+        }
       });
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [currentVideoId, currentDurationSec > 0 ? 1 : 0, lyricsRetryKey]);
+  }, [currentVideoId, currentDurationSec > 0 ? 1 : 0, lyricsRetryKey, nowPlayingOpen]);
 
   // Retry once automatically when opening Now Playing if lyrics were previously empty.
   useEffect(() => {
-    if (nowPlayingOpen && tvState.nowPlaying && !liveLyricsLoading && liveLyrics.lines.length === 0) {
+    if (
+      nowPlayingOpen &&
+      tvState.nowPlaying &&
+      !liveLyricsLoading &&
+      liveLyrics.lines.length === 0 &&
+      liveLyricsAttemptRef.current === tvState.nowPlaying.videoId
+    ) {
       setLyricsRetryKey((k) => k + 1);
     }
   }, [nowPlayingOpen]);
 
+  // Read latest TV state via ref so callbacks stay stable across the frequent
+  // position-only state broadcasts (memoized rows can then skip re-renders).
   const getTrackLimits = useCallback(
-    (track: TrackDto) => evaluateTrackLimits(track, tvState, myGuestId),
-    [tvState, myGuestId],
+    (track: TrackDto) => evaluateTrackLimits(track, tvStateRef.current, myGuestId),
+    [myGuestId],
   );
 
   const previewLimits = useMemo(
@@ -180,7 +279,7 @@ export default function App() {
 
   const handleEnqueue = useCallback(
     async (action: 'add' | 'next', track: TrackDto): Promise<boolean> => {
-      const limits = evaluateTrackLimits(track, tvState, myGuestId);
+      const limits = evaluateTrackLimits(track, tvStateRef.current, myGuestId);
       const blockedReason = action === 'next' ? limits.playNextBlockedReason : limits.addBlockedReason;
       if (blockedReason) {
         showToast(blockedReason, true);
@@ -210,8 +309,27 @@ export default function App() {
         setBusyMap((prev) => ({ ...prev, [track.videoId]: null }));
       }
     },
-    [guestName, loadSuggestions, myGuestId, showToast, tvState],
+    [guestName, loadSuggestions, myGuestId, showToast],
   );
+
+  const handleAddTrack = useCallback(
+    (track: TrackDto) => {
+      void handleEnqueue('add', track);
+    },
+    [handleEnqueue],
+  );
+
+  const handlePlayNextTrack = useCallback(
+    (track: TrackDto) => {
+      void handleEnqueue('next', track);
+    },
+    [handleEnqueue],
+  );
+
+  const handlePreviewTrack = useCallback((track: TrackDto | null) => {
+    if (track) void loadSongPreviewSheet();
+    setPreviewTrack(track);
+  }, []);
 
   const saveGuestName = (next: string) => {
     const cleaned = next.trim().slice(0, 24);
@@ -249,6 +367,7 @@ export default function App() {
   );
 
   const openNowPlaying = (mode: NowPlayingModalMode = 'player', openVocals = false) => {
+    void loadNowPlayingModal();
     setNowPlayingMode(mode);
     setNowPlayingVocalsOpen(openVocals);
     setNowPlayingOpen(true);
@@ -356,6 +475,11 @@ export default function App() {
                 exit={{ opacity: 0, y: -8, scale: 0.99 }}
                 transition={{ duration: 0.22, ease: [0.41, 0, 0.12, 0.99] }}
               >
+                <Suspense
+                  fallback={
+                    <div className="px-3 py-10 text-center text-sm text-[#8e8e93]">Loading…</div>
+                  }
+                >
                 {tab === 'discover' && (
                   <DiscoverTab
                     suggestions={suggestions}
@@ -365,31 +489,33 @@ export default function App() {
                     busyMap={busyMap}
                     doneMap={doneMap}
                     onRefresh={loadSuggestions}
-                    onPreview={setPreviewTrack}
-                    onAdd={(t) => { handleEnqueue('add', t); }}
-                    onPlayNext={(t) => { handleEnqueue('next', t); }}
+                    onPreview={handlePreviewTrack}
+                    onAdd={handleAddTrack}
+                    onPlayNext={handlePlayNextTrack}
                   />
                 )}
                 {tab === 'search' && (
                   <SearchTab
                     moods={suggestions?.moods ?? []}
+                    preferMusicOnly={preferMusicOnly}
                     getTrackLimits={getTrackLimits}
                     busyMap={busyMap}
                     doneMap={doneMap}
-                    onPreview={setPreviewTrack}
-                    onAdd={(t) => { handleEnqueue('add', t); }}
-                    onPlayNext={(t) => { handleEnqueue('next', t); }}
+                    onPreview={handlePreviewTrack}
+                    onAdd={handleAddTrack}
+                    onPlayNext={handlePlayNextTrack}
                   />
                 )}
                 {tab === 'queue' && (
                   <QueueTab
                     state={tvState}
                     myGuestId={myGuestId}
-                    onPreview={setPreviewTrack}
+                    onPreview={handlePreviewTrack}
                     onRemoveOwn={handleRemoveOwnQueue}
                     onOpenNowPlaying={() => openNowPlaying('player')}
                   />
                 )}
+                </Suspense>
               </motion.div>
             </AnimatePresence>
           </div>
@@ -416,7 +542,11 @@ export default function App() {
                   key={id}
                   type="button"
                   whileTap={{ scale: 0.93 }}
-                  onClick={() => setTab(id)}
+                  onClick={() => {
+                    if (id === 'search') void loadSearchTab();
+                    if (id === 'queue') void loadQueueTab();
+                    setTab(id);
+                  }}
                   className={`relative flex flex-1 flex-col items-center gap-0.5 rounded-full py-1.5 transition-colors ${
                     active ? 'text-white' : 'text-[#8e8e93] hover:text-white/80'
                   }`}
@@ -468,6 +598,7 @@ export default function App() {
         {/* Full-Screen BitChord Now Playing Modal (Player · Lyrics · Queue) */}
         <AnimatePresence>
           {nowPlayingOpen && tvState.nowPlaying && (
+            <Suspense fallback={null}>
             <NowPlayingModal
               key="bc-now-playing"
               state={tvState}
@@ -481,23 +612,26 @@ export default function App() {
                 setNowPlayingVocalsOpen(false);
               }}
               onRetryLyrics={() => setLyricsRetryKey((k) => k + 1)}
-              onPreviewTrack={(t) => setPreviewTrack(t)}
+              onPreviewTrack={handlePreviewTrack}
               onOwnerControl={handleOwnerControl}
               onRemoveOwnQueue={handleRemoveOwnQueue}
             />
+            </Suspense>
           )}
         </AnimatePresence>
 
         {/* BitChord Song Preview Sheet (0:00 synced audio + lyrics + Add/Next only) */}
-        <SongPreviewSheet
-          track={previewTrack}
-          limits={previewLimits}
-          ownQueueItem={previewOwnQueueItem}
-          onRemoveOwn={handleRemoveOwnQueue}
-          onClose={() => setPreviewTrack(null)}
-          onAdd={(t) => handleEnqueue('add', t)}
-          onPlayNext={(t) => handleEnqueue('next', t)}
-        />
+        <Suspense fallback={null}>
+          <SongPreviewSheet
+            track={previewTrack}
+            limits={previewLimits}
+            ownQueueItem={previewOwnQueueItem}
+            onRemoveOwn={handleRemoveOwnQueue}
+            onClose={() => setPreviewTrack(null)}
+            onAdd={(t) => handleEnqueue('add', t)}
+            onPlayNext={(t) => handleEnqueue('next', t)}
+          />
+        </Suspense>
 
         {/* Rename Modal (accessible anytime from top-right pill) */}
         <GuestNameModal

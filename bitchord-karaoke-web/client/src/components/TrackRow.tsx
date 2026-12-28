@@ -1,5 +1,7 @@
-import { AnimatePresence, motion } from 'framer-motion';
+import { memo } from 'react';
+import { motion } from 'framer-motion';
 import { Check, ListEnd, ListPlus, Mic2, Play, Trash2 } from 'lucide-react';
+import { sizedThumb } from '../thumb';
 import type { TrackDto } from '../types';
 
 interface TrackRowProps {
@@ -20,7 +22,7 @@ interface TrackRowProps {
   readOnly?: boolean;
 }
 
-export function TrackRow({
+export const TrackRow = memo(function TrackRow({
   track,
   allowPlayNext,
   playNextLocked = false,
@@ -50,11 +52,12 @@ export function TrackRow({
       >
         {track.thumbnailUrl ? (
           <img
-            src={track.thumbnailUrl}
+            src={sizedThumb(track.thumbnailUrl, 120)}
             alt=""
             referrerPolicy="no-referrer"
             className="h-full w-full object-cover"
             loading="lazy"
+            decoding="async"
           />
         ) : (
           <div className="flex h-full w-full items-center justify-center text-white/30">
@@ -138,29 +141,15 @@ export function TrackRow({
                   : `Play ${track.title} next`
               }
             >
-              <AnimatePresence mode="wait" initial={false}>
-                {addedAction === 'next' ? (
-                  <motion.span
-                    key="next-ok"
-                    initial={{ scale: 0.5, opacity: 0 }}
-                    animate={{ scale: 1, opacity: 1 }}
-                    exit={{ scale: 0.5, opacity: 0 }}
-                    transition={{ type: 'spring', stiffness: 500, damping: 24 }}
-                  >
-                    <Check className="h-4 w-4 text-emerald-400" />
-                  </motion.span>
-                ) : (
-                  <motion.span
-                    key="next-icon"
-                    initial={{ scale: 0.8, opacity: 0 }}
-                    animate={{ scale: 1, opacity: 1 }}
-                    exit={{ scale: 0.8, opacity: 0 }}
-                    transition={{ duration: 0.12 }}
-                  >
-                    <ListPlus className="h-4 w-4" />
-                  </motion.span>
-                )}
-              </AnimatePresence>
+              {addedAction === 'next' ? (
+                <span className="inline-flex">
+                  <Check className="h-4 w-4 text-emerald-400" />
+                </span>
+              ) : (
+                <span className="inline-flex">
+                  <ListPlus className="h-4 w-4" />
+                </span>
+              )}
             </motion.button>
           )}
           <motion.button
@@ -182,44 +171,24 @@ export function TrackRow({
                 : `Add ${track.title} to queue`
             }
           >
-            <AnimatePresence mode="wait" initial={false}>
-              {addedAction === 'add' ? (
-                <motion.span
-                  key="add-ok"
-                  initial={{ scale: 0.6, opacity: 0 }}
-                  animate={{ scale: 1, opacity: 1 }}
-                  exit={{ scale: 0.6, opacity: 0 }}
-                  className="inline-flex items-center gap-1"
-                >
-                  <Check className="h-3.5 w-3.5" />
-                  <span>Added</span>
-                </motion.span>
-              ) : addBlockedReason ? (
-                <motion.span
-                  key="add-blocked"
-                  initial={{ scale: 0.85, opacity: 0 }}
-                  animate={{ scale: 1, opacity: 1 }}
-                  exit={{ scale: 0.85, opacity: 0 }}
-                  className="inline-flex items-center gap-1"
-                >
-                  <span>{isNowPlaying ? 'Playing' : inQueue ? 'Queued' : 'Queue'}</span>
-                </motion.span>
-              ) : (
-                <motion.span
-                  key="add-idle"
-                  initial={{ scale: 0.85, opacity: 0 }}
-                  animate={{ scale: 1, opacity: 1 }}
-                  exit={{ scale: 0.85, opacity: 0 }}
-                  className="inline-flex items-center gap-1"
-                >
-                  <ListEnd className="h-3.5 w-3.5" />
-                  <span>Queue</span>
-                </motion.span>
-              )}
-            </AnimatePresence>
+            {addedAction === 'add' ? (
+              <span className="inline-flex items-center gap-1">
+                <Check className="h-3.5 w-3.5" />
+                <span>Added</span>
+              </span>
+            ) : addBlockedReason ? (
+              <span className="inline-flex items-center gap-1">
+                <span>{isNowPlaying ? 'Playing' : inQueue ? 'Queued' : 'Queue'}</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1">
+                <ListEnd className="h-3.5 w-3.5" />
+                <span>Queue</span>
+              </span>
+            )}
           </motion.button>
         </div>
       )}
     </div>
   );
-}
+});

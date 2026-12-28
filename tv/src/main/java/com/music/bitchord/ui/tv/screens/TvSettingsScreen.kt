@@ -98,6 +98,47 @@ private enum class SettingsSheet {
 
 private const val DefaultBlurb = "Playback, sound and display preferences for BitChord on this TV."
 
+/** Isolated so D-pad focus changing the description never recomposes the settings list. */
+@Composable
+private fun TvSettingsBlurbPane(
+    blurbProvider: () -> String,
+    modifier: Modifier = Modifier,
+) {
+    val blurb = blurbProvider()
+    val reduceAnimation = com.music.bitchord.ui.tv.LocalTvPerformance.current.reduceAnimation
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        TvAppMark(size = 120.dp)
+        Spacer(modifier = Modifier.height(22.dp))
+        if (reduceAnimation) {
+            Text(
+                text = blurb,
+                style = TvType.Callout,
+                color = TvGlass.TextSecondary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(max = 272.dp),
+            )
+        } else {
+            AnimatedContent(
+                targetState = blurb,
+                transitionSpec = { fadeIn().togetherWith(fadeOut()) },
+                label = "settingsBlurb",
+            ) { text ->
+                Text(
+                    text = text,
+                    style = TvType.Callout,
+                    color = TvGlass.TextSecondary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.widthIn(max = 272.dp),
+                )
+            }
+        }
+    }
+}
+
 /**
  * Settings, as tvOS lays it out: the app on the left with a plain description of
  * whatever row has focus, the grouped rows on the right. Values are written out
@@ -114,38 +155,9 @@ fun TvSettingsScreen(
     TvChromePinned()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
-    val account by viewModel.account.collectAsStateWithLifecycle()
-
-    val automix by AppSettings.smartFadeEnabled.collectAsStateWithLifecycle()
-    val automixModels by AutomixModels.state.collectAsStateWithLifecycle()
-    val karaokeFeature by AppSettings.karaokeFeature.collectAsStateWithLifecycle()
     val karaokeServerUrl by TvSettings.karaokeServerUrl.collectAsStateWithLifecycle()
     val karaokeServerToken by TvSettings.karaokeServerToken.collectAsStateWithLifecycle()
-    val karaokePreloadCount by TvSettings.karaokePreloadCount.collectAsStateWithLifecycle()
-    val karaokeAlwaysWait by TvSettings.karaokeAlwaysWait.collectAsStateWithLifecycle()
-    val stemPlaybackActive by RemoteKaraokeClient.stemPlaybackActive.collectAsStateWithLifecycle()
     val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
-    val crossfade by AppSettings.crossfadeSeconds.collectAsStateWithLifecycle()
-    val autoplay by AppSettings.autoplay.collectAsStateWithLifecycle()
-    val skipSilence by AppSettings.skipSilence.collectAsStateWithLifecycle()
-    val eqEnabled by AppSettings.equalizerEnabled.collectAsStateWithLifecycle()
-    val spatial by TvSettings.spatialAudioEnabled.collectAsStateWithLifecycle()
-    val loudness by AppSettings.loudnessNormalization.collectAsStateWithLifecycle()
-    val usbDac by AppSettings.preferUsbDac.collectAsStateWithLifecycle()
-    val syncedLyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
-    val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
-    val canvas by AppSettings.animatedCanvas.collectAsStateWithLifecycle()
-    val lyricsCanvas by TvSettings.tvLyricsCanvasEnabled.collectAsStateWithLifecycle()
-    val nerdStats by AppSettings.showNerdStats.collectAsStateWithLifecycle()
-    val themeId by TvSettings.tvTheme.collectAsStateWithLifecycle()
-    val playerStyle by TvSettings.tvPlayerStyle.collectAsStateWithLifecycle()
-    val nowPlayingPopup by TvSettings.tvNowPlayingPopupEnabled.collectAsStateWithLifecycle()
-    val uiScale by TvSettings.tvUiScale.collectAsStateWithLifecycle()
-    val refreshRate by TvRefreshRateController.preference.collectAsStateWithLifecycle()
-    val reduceMotion by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
-    val reduceTransparency by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
-    val audioCacheLimit by AppSettings.audioCacheLimitBytes.collectAsStateWithLifecycle()
 
     var cacheUsedText by remember { mutableStateOf("Calculating…") }
     var cacheCleared by remember { mutableStateOf(false) }
@@ -159,45 +171,19 @@ fun TvSettingsScreen(
     var blurb by remember { mutableStateOf(DefaultBlurb) }
     var sheet by remember { mutableStateOf<SettingsSheet?>(null) }
     val update by AppUpdateChecker.available.collectAsStateWithLifecycle()
-    val connectEnabled by LanConnect.enabled.collectAsStateWithLifecycle()
-    val connectPeers by LanConnect.peers.collectAsStateWithLifecycle()
-    val connectPaired by LanConnect.paired.collectAsStateWithLifecycle()
-    val connectSpeakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
-    val connectName by LanConnect.name.collectAsStateWithLifecycle()
-    val guestWebEnabled by TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
-    val guestWebUrl by TvSettings.guestWebUrl.collectAsStateWithLifecycle()
-    val guestConnected by com.music.bitchord.ui.tv.guest.TvGuestBridge.connected.collectAsStateWithLifecycle()
-    val guestCount by com.music.bitchord.ui.tv.guest.TvGuestBridge.guestCount.collectAsStateWithLifecycle()
 
     Row(
         modifier = modifier
             .fillMaxSize()
             .padding(top = TvDimensions.ContentTop),
     ) {
-        Column(
+        TvSettingsBlurbPane(
+            blurbProvider = { blurb },
             modifier = Modifier
                 .weight(0.42f)
                 .fillMaxHeight()
                 .padding(horizontal = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            TvAppMark(size = 120.dp)
-            Spacer(modifier = Modifier.height(22.dp))
-            AnimatedContent(
-                targetState = blurb,
-                transitionSpec = { fadeIn().togetherWith(fadeOut()) },
-                label = "settingsBlurb",
-            ) { text ->
-                Text(
-                    text = text,
-                    style = TvType.Callout,
-                    color = TvGlass.TextSecondary,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.widthIn(max = 272.dp),
-                )
-            }
-        }
+        )
 
         LazyColumn(
             modifier = Modifier
@@ -208,6 +194,8 @@ fun TvSettingsScreen(
         ) {
             item(key = "hdr_account", contentType = "header") { TvListHeader("Account") }
             item(key = "account", contentType = "row") {
+                val signedIn by viewModel.signedIn.collectAsStateWithLifecycle()
+                val account by viewModel.account.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "YouTube Music",
                     value = if (signedIn) account?.name ?: "Signed In" else "Sign In",
@@ -218,6 +206,9 @@ fun TvSettingsScreen(
 
             item(key = "hdr_playback", contentType = "header") { TvListHeader("Playback") }
             item(key = "automix", contentType = "row") {
+                val automix by AppSettings.smartFadeEnabled.collectAsStateWithLifecycle()
+                val automixModels by AutomixModels.state.collectAsStateWithLifecycle()
+                val stemPlaybackActive by RemoteKaraokeClient.stemPlaybackActive.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Automix",
                     // Its models are fetched on first use; until then songs crossfade normally.
@@ -244,8 +235,23 @@ fun TvSettingsScreen(
                     },
                 )
             }
+            item(key = "prefer_music_only", contentType = "row") {
+                val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
+                TvListRow(
+                    title = "Prefer Music Only",
+                    value = onOff(preferMusicOnly),
+                    onFocused = {
+                        blurb = "Hides music videos across the app and Guest Web, and plays official audio tracks instead for accurate lyrics."
+                    },
+                    onClick = {
+                        AppSettings.setPreferMusicOnly(!preferMusicOnly)
+                        com.music.bitchord.ui.tv.guest.TvGuestBridge.pushSettingsUpdate()
+                    },
+                )
+            }
             item(key = "hdr_karaoke_server", contentType = "header") { TvListHeader("Karaoke Server") }
             item(key = "remote_karaoke", contentType = "row") {
+                val karaokeFeature by AppSettings.karaokeFeature.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Remote Karaoke",
                     value = if (!hasRemoteKaraoke) "Find server" else onOff(karaokeFeature),
@@ -289,6 +295,7 @@ fun TvSettingsScreen(
             }
             if (hasRemoteKaraoke) {
                 item(key = "karaoke_preload_count", contentType = "row") {
+                    val karaokePreloadCount by TvSettings.karaokePreloadCount.collectAsStateWithLifecycle()
                     TvListRow(
                         title = "Preload Upcoming Songs",
                         value = when (karaokePreloadCount) {
@@ -313,6 +320,7 @@ fun TvSettingsScreen(
                     )
                 }
                 item(key = "karaoke_always_wait", contentType = "row") {
+                    val karaokeAlwaysWait by TvSettings.karaokeAlwaysWait.collectAsStateWithLifecycle()
                     TvListRow(
                         title = "Always Wait for Karaoke",
                         value = onOff(karaokeAlwaysWait),
@@ -355,6 +363,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "crossfade", contentType = "row") {
+                val crossfade by AppSettings.crossfadeSeconds.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Crossfade",
                     value = if (crossfade > 0) "$crossfade s" else "Off",
@@ -372,6 +381,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "autoplay", contentType = "row") {
+                val autoplay by AppSettings.autoplay.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Autoplay",
                     value = onOff(autoplay),
@@ -380,6 +390,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "skip_silence", contentType = "row") {
+                val skipSilence by AppSettings.skipSilence.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Skip Silence",
                     value = onOff(skipSilence),
@@ -390,6 +401,7 @@ fun TvSettingsScreen(
 
             item(key = "hdr_sound", contentType = "header") { TvListHeader("Sound") }
             item(key = "equalizer", contentType = "row") {
+                val eqEnabled by AppSettings.equalizerEnabled.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Equalizer",
                     value = onOff(eqEnabled),
@@ -398,6 +410,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "spatial_audio", contentType = "row") {
+                val spatial by TvSettings.spatialAudioEnabled.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Spatial Audio",
                     value = onOff(spatial),
@@ -409,6 +422,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "sound_check", contentType = "row") {
+                val loudness by AppSettings.loudnessNormalization.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Sound Check",
                     value = onOff(loudness),
@@ -417,6 +431,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "usb_dac", contentType = "row") {
+                val usbDac by AppSettings.preferUsbDac.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "USB DAC",
                     value = onOff(usbDac),
@@ -427,6 +442,7 @@ fun TvSettingsScreen(
 
             item(key = "hdr_now_playing", contentType = "header") { TvListHeader("Now Playing") }
             item(key = "now_playing_popup", contentType = "row") {
+                val nowPlayingPopup by TvSettings.tvNowPlayingPopupEnabled.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Now Playing Popup",
                     value = onOff(nowPlayingPopup),
@@ -435,6 +451,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "synced_lyrics", contentType = "row") {
+                val syncedLyrics by AppSettings.syncedLyrics.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Synced Lyrics",
                     value = onOff(syncedLyrics),
@@ -443,6 +460,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "lyrics_sources", contentType = "row") {
+                val lyricsSources by AppSettings.lyricsSources.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Lyrics Sources",
                     value = "${lyricsSources.size} On",
@@ -451,6 +469,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "motion_artwork", contentType = "row") {
+                val canvas by AppSettings.animatedCanvas.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Motion Artwork",
                     value = onOff(canvas),
@@ -459,6 +478,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "motion_artwork_lyrics", contentType = "row") {
+                val lyricsCanvas by TvSettings.tvLyricsCanvasEnabled.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Motion Artwork in Lyrics",
                     value = onOff(lyricsCanvas),
@@ -467,6 +487,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "nerd_stats", contentType = "row") {
+                val nerdStats by AppSettings.showNerdStats.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Stats for Nerds",
                     value = onOff(nerdStats),
@@ -477,6 +498,7 @@ fun TvSettingsScreen(
 
             item(key = "hdr_display", contentType = "header") { TvListHeader("Display") }
             item(key = "appearance", contentType = "row") {
+                val themeId by TvSettings.tvTheme.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Appearance",
                     value = AppThemeOption.fromId(themeId).title,
@@ -485,6 +507,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "player_background", contentType = "row") {
+                val playerStyle by TvSettings.tvPlayerStyle.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Player Background",
                     value = playerStyle.label,
@@ -496,6 +519,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "interface_size", contentType = "row") {
+                val uiScale by TvSettings.tvUiScale.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Interface Size",
                     value = "${(uiScale * 100).toInt()}%",
@@ -508,6 +532,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "refresh_rate", contentType = "row") {
+                val refreshRate by TvRefreshRateController.preference.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Refresh Rate",
                     value = refreshRate.label.substringBefore(" ("),
@@ -516,6 +541,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "reduce_motion", contentType = "row") {
+                val reduceMotion by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Reduce Motion",
                     value = onOff(reduceMotion),
@@ -524,6 +550,7 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "reduce_transparency", contentType = "row") {
+                val reduceTransparency by AppSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Reduce Transparency",
                     value = onOff(reduceTransparency),
@@ -534,6 +561,7 @@ fun TvSettingsScreen(
 
             item(key = "hdr_storage", contentType = "header") { TvListHeader("Storage") }
             item(key = "audio_cache_limit", contentType = "row") {
+                val audioCacheLimit by AppSettings.audioCacheLimitBytes.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Audio Cache Limit",
                     value = formatCacheLimit(audioCacheLimit),
@@ -568,6 +596,11 @@ fun TvSettingsScreen(
 
             item(key = "hdr_connections", contentType = "header") { TvListHeader("Connections") }
             item(key = "bitchord_connect", contentType = "row") {
+                val connectEnabled by LanConnect.enabled.collectAsStateWithLifecycle()
+                val connectPeers by LanConnect.peers.collectAsStateWithLifecycle()
+                val connectPaired by LanConnect.paired.collectAsStateWithLifecycle()
+                val connectSpeakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+                val connectName by LanConnect.name.collectAsStateWithLifecycle()
                 val activeSpeakerName = connectSpeakerPeer?.let { id ->
                     connectPeers.firstOrNull { it.id == id }?.name
                         ?: connectPaired.firstOrNull { it.id == id }?.name
@@ -586,6 +619,10 @@ fun TvSettingsScreen(
                 )
             }
             item(key = "guest_karaoke_web", contentType = "row") {
+                val guestWebEnabled by TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
+                val guestWebUrl by TvSettings.guestWebUrl.collectAsStateWithLifecycle()
+                val guestConnected by com.music.bitchord.ui.tv.guest.TvGuestBridge.connected.collectAsStateWithLifecycle()
+                val guestCount by com.music.bitchord.ui.tv.guest.TvGuestBridge.guestCount.collectAsStateWithLifecycle()
                 TvListRow(
                     title = "Guest Karaoke Web",
                     value = when {

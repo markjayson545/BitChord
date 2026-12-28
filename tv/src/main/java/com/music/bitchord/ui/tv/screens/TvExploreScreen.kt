@@ -20,7 +20,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,12 +28,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaController
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.MoodGenre
 import com.music.bitchord.data.model.MoodGenreSection
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
+import com.music.bitchord.data.model.withoutVideos
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.playSongs
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.screens.MOOD_CARD_ASPECT
@@ -60,7 +62,10 @@ fun TvExploreScreen(
     onNavigateToNowPlaying: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    LaunchedEffect(Unit) { viewModel.onExploreShown() }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(150L)
+        viewModel.onExploreShown()
+    }
     val selected by viewModel.selectedMoodGenre.collectAsStateWithLifecycle()
     val mood = selected
     if (mood == null) {
@@ -145,7 +150,7 @@ private fun TvMoodPage(
     modifier: Modifier = Modifier,
 ) {
     val shelves by viewModel.moodGenreShelves.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
+    val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
     var menuSong by remember { mutableStateOf<Song?>(null) }
 
     when (val state = shelves) {
@@ -155,10 +160,14 @@ private fun TvMoodPage(
             onRetry = { viewModel.openMoodGenre(mood) },
             modifier = modifier,
         )
-        is UiState.Success -> TvShelfFeed(
-            shelves = state.data,
+        is UiState.Success -> {
+            val visibleShelves = remember(state.data, preferMusicOnly) {
+                if (preferMusicOnly) state.data.withoutVideos() else state.data
+            }
+            TvShelfFeed(
+                shelves = visibleShelves,
             onPlaySong = { song ->
-                scope.launch { mediaController?.playSongs(listOf(song), 0) }
+                viewModel.viewModelScope.launch { mediaController?.playSongs(listOf(song), 0) }
                 onNavigateToNowPlaying()
             },
             onSongMenu = { menuSong = it },
@@ -177,8 +186,9 @@ private fun TvMoodPage(
                     ),
                 )
             },
-            modifier = modifier,
-        )
+                modifier = modifier,
+            )
+        }
     }
 
     menuSong?.let { song ->
