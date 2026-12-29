@@ -157,6 +157,13 @@ data class LyricLine(
     val isWordSynced: Boolean get() = words.isNotEmpty()
 
     /**
+     * Whether this line carries true word-by-word or syllable-by-syllable timing
+     * rather than a single span covering an entire multi-word line.
+     */
+    val hasGranularWordSync: Boolean
+        get() = words.size >= 2 || words.any { it.syllables.size >= 2 }
+
+    /**
      * Where each of [words] sits in [text], as character ranges.
      *
      * Walked from where the last one ended rather than searched from the start,
@@ -651,3 +658,17 @@ private const val GROW_BLOOM_LONG = 1.1f
 /** A word held this long lifts as far as it is going to. */
 private const val GROW_LIFT_PACE_MS = 2_000f
 private const val GROW_LIFT_FLOOR = 0.3f
+
+/**
+ * Whether [this] carries genuine word-by-word (or syllable-by-syllable) timing.
+ *
+ * Distinguishes true word-synced lyrics from degenerate payloads where a
+ * provider wraps each entire multi-word line inside a single timed span
+ * (`words.size == 1` with internal whitespace and no syllable breakdown).
+ */
+fun List<LyricLine>.hasWordSyncedLyrics(): Boolean {
+    val withWords = filter { !it.isGap && it.isWordSynced }
+    if (withWords.isEmpty()) return false
+    if (withWords.any { it.hasGranularWordSync }) return true
+    return withWords.all { line -> line.words.single().text.none(Char::isWhitespace) }
+}

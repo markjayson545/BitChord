@@ -774,6 +774,18 @@ class SourcesTest {
         )
     }
 
+    @Test
+    fun `bestOfficialAudioForVideo rejects blank artist and video types`() {
+        val target = TrackMatcher.Target("Big Dawgs", "Hanumankind, Kalmi", durationSec = 391, isVideo = true)
+        val blankArtist = song("Big Dawgs", "", "3:11").copy(videoId = "blank")
+        val omv = song("Big Dawgs", "Hanumankind, Kalmi", "3:11")
+            .copy(videoId = "omv", musicVideoType = com.music.bitchord.data.model.MusicVideoType.OMV)
+        val ugc = song("Big Dawgs", "Hanumankind, Kalmi", "3:11")
+            .copy(videoId = "ugc", musicVideoType = com.music.bitchord.data.model.MusicVideoType.UGC)
+
+        assertNull(TrackMatcher.bestOfficialAudioForVideo(listOf(blankArtist, omv, ugc), target))
+    }
+
     /**
      * A declared tier is a reason to prefer one copy of a recording over
      * another. It is not a reason to play a different recording — the DJ edit

@@ -40,6 +40,17 @@ object BiniLyrics {
     data class Match(val isrc: String?, val lines: List<LyricLine>)
 
     /**
+     * Picks the best hit from an ISRC lookup, preferring a `"word"`-timed
+     * entry with a [Hit.lyricsUrl] over a `"line"`-timed one.
+     */
+    fun pickIsrcHit(results: List<Hit>): Hit? {
+        val withUrl = results.filter { !it.lyricsUrl.isNullOrBlank() }
+        return withUrl.firstOrNull { it.timingType.equals("word", ignoreCase = true) }
+            ?: withUrl.firstOrNull()
+            ?: results.firstOrNull()
+    }
+
+    /**
      * Which recording this is, without fetching its words.
      *
      * The search is small — a couple of hundred bytes — and it is the only
@@ -51,16 +62,25 @@ object BiniLyrics {
     internal suspend fun identify(
         query: LyricsQuery,
         isrc: String? = null,
+        prioritizeSyllableSync: Boolean = false,
+        get: suspend (String) -> String? = { lyricsGet(it) },
     ): Hit? = withContext(Dispatchers.IO) {
+        var fallbackHit: Hit? = null
         if (!isrc.isNullOrBlank()) {
             val url = BASE.toHttpUrl().newBuilder()
                 .addQueryParameter("isrc", isrc)
                 .build()
-            val body = lyricsGet(url.toString()) ?: return@withContext null
-            val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
-                ?: return@withContext null
-            return@withContext response.results.orEmpty().firstOrNull { !it.lyricsUrl.isNullOrBlank() }
-                ?: response.results.orEmpty().firstOrNull()
+            val body = get(url.toString())
+            val response = body?.let { runCatching { lyricsJson.decodeFromString<Response>(it) }.getOrNull() }
+            val isrcHit = response?.results?.let(::pickIsrcHit)
+            if (isrcHit != null) {
+                if (!prioritizeSyllableSync || isrcHit.timingType.equals("word", ignoreCase = true)) {
+                    return@withContext isrcHit
+                }
+                fallbackHit = isrcHit
+            } else if (!prioritizeSyllableSync) {
+                return@withContext null
+            }
         }
 
         for ((variantTitle, variantArtist) in query.queryVariants()) {
@@ -76,15 +96,24 @@ object BiniLyrics {
 
             // A miss is a 404 here rather than an empty result set, which
             // [lyricsGet] already turns into a null.
-            val body = lyricsGet(url.toString()) ?: continue
+            val body = get(url.toString()) ?: continue
             val response = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()
                 ?: continue
             val results = response.results.orEmpty()
-            best(results, query.rawTitle, query.searchArtist, query.durationMs, query.album)?.let {
-                return@withContext it
+            val matched = best(
+                results,
+                query.rawTitle,
+                query.searchArtist,
+                query.durationMs,
+                query.album,
+                prioritizeSyllableSync = prioritizeSyllableSync,
+            ) ?: continue
+            if (!prioritizeSyllableSync || matched.timingType.equals("word", ignoreCase = true)) {
+                return@withContext matched
             }
+            if (fallbackHit == null) fallbackHit = matched
         }
-        null
+        fallbackHit
     }
 
     internal suspend fun identify(
@@ -93,11 +122,13 @@ object BiniLyrics {
         durationMs: Long,
         album: String? = null,
         isrc: String? = null,
-    ): Hit? = identify(LyricsQuery.from(title, artist, album, durationMs), isrc)
+        prioritizeSyllableSync: Boolean = false,
+    ): Hit? = identify(LyricsQuery.from(title, artist, album, durationMs), isrc, prioritizeSyllableSync)
 
     /**
      * The search by name can put a different recording first. So a hit is taken only if it
-     * passes [LyricsMatch.pickBest], preferring entries that actually carry a [Hit.lyricsUrl].
+     * passes [LyricsMatch.pickBest], preferring entries that actually carry a [Hit.lyricsUrl]
+     * (and `"word"` timing when [prioritizeSyllableSync] is enabled).
      */
     fun best(
         results: List<Hit>,
@@ -105,10 +136,9 @@ object BiniLyrics {
         artist: String,
         durationMs: Long,
         album: String? = null,
+        prioritizeSyllableSync: Boolean = false,
     ): Hit? {
-        val withUrl = results.filter { !it.lyricsUrl.isNullOrBlank() }
-        val pool = withUrl.ifEmpty { results }
-        return LyricsMatch.pickBest(
+        fun pick(pool: List<Hit>): Hit? = LyricsMatch.pickBest(
             items = pool,
             wantedTitle = title,
             wantedArtist = artist,
@@ -123,6 +153,15 @@ object BiniLyrics {
                 durationSec = hit.duration?.toDouble(),
             )
         }
+
+        val withUrl = results.filter { !it.lyricsUrl.isNullOrBlank() }
+        if (prioritizeSyllableSync) {
+            val wordWithUrl = withUrl.filter { it.timingType.equals("word", ignoreCase = true) }
+            if (wordWithUrl.isNotEmpty()) {
+                pick(wordWithUrl)?.let { return it }
+            }
+        }
+        return pick(withUrl.ifEmpty { results })
     }
 
     /**
@@ -147,7 +186,11 @@ object BiniLyrics {
         query: LyricsQuery,
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
-    ): Match? = identify(query, isrc)?.let { lyricsFor(it, if (isrc.isNullOrBlank()) query.durationMs else 0L, get) }
+        prioritizeSyllableSync: Boolean = false,
+    ): Match? = identify(query, isrc, prioritizeSyllableSync)?.let { hit ->
+        val matchedViaIsrc = !isrc.isNullOrBlank() && hit.isrc.equals(isrc, ignoreCase = true)
+        lyricsFor(hit, if (matchedViaIsrc) 0L else query.durationMs, get)
+    }
 
     suspend fun lyrics(
         title: String,
@@ -156,7 +199,8 @@ object BiniLyrics {
         album: String? = null,
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
-    ): Match? = lyrics(LyricsQuery.from(title, artist, album, durationMs), isrc, get)
+        prioritizeSyllableSync: Boolean = false,
+    ): Match? = lyrics(LyricsQuery.from(title, artist, album, durationMs), isrc, get, prioritizeSyllableSync)
 
     @Serializable
     data class Response(

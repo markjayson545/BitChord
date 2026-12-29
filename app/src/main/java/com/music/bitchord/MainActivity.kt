@@ -251,6 +251,7 @@ import com.music.bitchord.playback.toggleShuffle
 import com.music.bitchord.playback.upgradeQuality
 import com.music.bitchord.playback.revertToOriginal
 import com.music.bitchord.playback.swapToVersion
+import com.music.bitchord.playback.VersionChoiceStore
 import com.music.bitchord.playback.smart.VersionAudioAligner
 import com.music.bitchord.download.DownloadSession
 import com.music.bitchord.download.DownloadStore
@@ -1509,10 +1510,11 @@ private fun BitChordApp(
 
             // The original MediaItem was never removed, so failure only needs
             // to release the loading state and resume it immediately.
-            if (audio == null || audio.videoId == song.videoId) {
+            if (audio == null || audio.videoId == song.videoId || audio.isVideo) {
                 TrackLog.w("Player", "audio switch found no distinct official song", song.videoId)
-                // The switch is always offered now, so say when there was nothing to switch to.
-                if (song.videoId !in missingVersions) missingVersions += song.videoId
+                // Only mark missing when confirmed (not on transient network error).
+                val confirmedMissing = YtMusicRepository.cachedAudioVersion(song.videoId)?.videoId == song.videoId
+                if (confirmedMissing && song.videoId !in missingVersions) missingVersions += song.videoId
                 if (stillCurrent) showQueueNotice(versionContext.getString(R.string.no_audio_version))
                 if (stillCurrent && resumeAfterResolution) c.play()
                 return
@@ -1583,7 +1585,10 @@ private fun BitChordApp(
 
             if (video == null || video.videoId == song.videoId) {
                 TrackLog.w("Player", "video switch found no distinct video", song.videoId)
-                if (song.videoId !in missingVersions) missingVersions += song.videoId
+                // Only mark missing when confirmed (not on transient network error).
+                if (YtMusicRepository.isVideoVersionMissing(song.videoId) && song.videoId !in missingVersions) {
+                    missingVersions += song.videoId
+                }
                 if (stillCurrent) showQueueNotice(versionContext.getString(R.string.no_video_version))
                 if (stillCurrent && resumeAfterResolution) c.play()
                 return
@@ -1597,6 +1602,7 @@ private fun BitChordApp(
             convertedVideoId = video.videoId
             TrackLog.d("Player", "video switch applying '${video.title}' (${video.videoId})", song.videoId)
             val target = video.copy(
+                isVideo = true,
                 queueTier = song.queueTier,
                 queueEntryId = song.queueEntryId,
                 radioName = song.radioName,
@@ -4754,10 +4760,40 @@ private fun BitChordApp(
                     }
                     if (switchingAudioVersion) return@toggle
                     val c = controller
+                    val storedCounterpart = VersionChoiceStore.counterpartOf(song.videoId)
+                        ?.takeIf { it.videoId != song.videoId && it.isVideo != song.isVideo }
                     val original = convertedFromVideo
                     val originalAudio = convertedFromAudio
                     when {
                         c == null -> Unit
+                        storedCounterpart != null -> {
+                            val target = storedCounterpart.copy(
+                                isVideoOrigin = storedCounterpart.isVideoOrigin ||
+                                    (!storedCounterpart.isVideo && song.isVideo),
+                                queueTier = song.queueTier,
+                                queueEntryId = song.queueEntryId,
+                                radioName = song.radioName,
+                                playbackSource = song.playbackSource,
+                                playbackSourceType = song.playbackSourceType,
+                                playbackSourceId = song.playbackSourceId,
+                            )
+                            if (target.isVideo) {
+                                keepVideoId = target.videoId
+                                convertedFromAudio = song
+                                convertedVideoId = target.videoId
+                                convertedFromVideo = null
+                                convertedAudioId = null
+                            } else {
+                                keepVideoId = null
+                                convertedFromVideo = song
+                                convertedAudioId = target.videoId
+                                convertedFromAudio = null
+                                convertedVideoId = null
+                            }
+                            if (!versionAlignmentPending(target.videoId)) optimisticVersionSong = target
+                            VersionChoiceStore.record(song, target)
+                            c.swapToVersion(target)
+                        }
                         original != null && (
                             convertedAudioId == song.videoId ||
                                 convertedAudioId == versionEffectiveSong.videoId ||

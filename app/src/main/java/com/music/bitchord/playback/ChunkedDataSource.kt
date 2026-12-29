@@ -12,6 +12,10 @@ import androidx.media3.datasource.TransferListener
 import com.music.bitchord.data.innertube.PlayerClient
 import com.music.bitchord.data.innertube.StreamResolver
 import java.io.InterruptedIOException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Fetches a stream as a run of bounded ranges instead of one open-ended read.
@@ -46,7 +50,21 @@ class ChunkedDataSource(
     private val upstream: DataSource,
     private val chunkBytes: Long,
     private val initialChunkBytes: Long = chunkBytes,
+    private val prefetchUpstreamFactory: DataSource.Factory? = null,
 ) : DataSource {
+
+    private class PrefetchedChunk(
+        val startPosition: Long,
+        val data: ByteArray,
+        val length: Int,
+        val error: Exception?,
+    )
+
+    private class PendingPrefetch(
+        val startPosition: Long,
+        val length: Long,
+        val future: Future<PrefetchedChunk>,
+    )
 
     private var baseSpec: DataSpec? = null
     private var position = 0L
@@ -55,6 +73,14 @@ class ChunkedDataSource(
     private var chunkOpen = false
     private var rangeBytes = chunkBytes
     private var isFirstChunk = true
+    private var openEndPosition = 0L
+
+    private var prefetchedBuffer: ByteArray? = null
+    private var prefetchedOffset = 0
+    private var prefetchedLength = 0
+    private val pendingPrefetches = ArrayDeque<PendingPrefetch>()
+    private var nextPrefetchPosition = -1L
+    private var prefetchCancelled = AtomicBoolean(false)
 
     /** Set when the request can't be improved on, and is simply forwarded. */
     private var passthrough = false
@@ -69,6 +95,8 @@ class ChunkedDataSource(
      * `clen`, which costs nothing to read; anything else is forwarded as-is.
      */
     override fun open(dataSpec: DataSpec): Long {
+        cancelPrefetch()
+        prefetchCancelled = AtomicBoolean(false)
         baseSpec = dataSpec
         position = dataSpec.position
 
@@ -104,6 +132,7 @@ class ChunkedDataSource(
         } else {
             minOf(total, position + dataSpec.length)
         }
+        openEndPosition = end
         bytesRemaining = (end - position).coerceAtLeast(0L)
         rangeBytes = minOf(chunkBytes, PlayerClient.rangeBytesFor(dataSpec.uri.toString()))
         if (bytesRemaining > 0) openChunk()
@@ -140,6 +169,55 @@ class ChunkedDataSource(
         }
         chunkRemaining = length
         chunkOpen = true
+        val afterChunk = position + length
+        if (nextPrefetchPosition < afterChunk) {
+            nextPrefetchPosition = afterChunk
+        }
+        fillPrefetchQueue()
+    }
+
+    private fun fillPrefetchQueue() {
+        val factory = prefetchUpstreamFactory ?: return
+        val specTemplate = baseSpec ?: return
+        while (pendingPrefetches.size < PREFETCH_SLOTS && nextPrefetchPosition in 0L until openEndPosition) {
+            val nextLen = minOf(rangeBytes, openEndPosition - nextPrefetchPosition)
+            if (nextLen <= 0L || nextLen > MAX_PREFETCH_BYTES) break
+            val queuedBytes = pendingPrefetches.sumOf { it.length }
+            if (pendingPrefetches.isNotEmpty() && queuedBytes + nextLen > MAX_TOTAL_PREFETCH_BYTES) break
+            val cancelToken = prefetchCancelled
+            val startPos = nextPrefetchPosition
+            val spec = specTemplate.buildUpon()
+                .setPosition(startPos)
+                .setLength(nextLen)
+                .build()
+            val future = chunkPrefetchExecutor.submit<PrefetchedChunk> {
+                if (cancelToken.get() || Thread.currentThread().isInterrupted) {
+                    return@submit PrefetchedChunk(startPos, EMPTY_BYTES, 0, InterruptedIOException("cancelled"))
+                }
+                var ds: DataSource? = null
+                try {
+                    ds = factory.createDataSource()
+                    ds.open(spec)
+                    val buf = ByteArray(nextLen.toInt())
+                    var filled = 0
+                    while (filled < buf.size) {
+                        if (cancelToken.get() || Thread.currentThread().isInterrupted) {
+                            return@submit PrefetchedChunk(startPos, EMPTY_BYTES, 0, InterruptedIOException("cancelled"))
+                        }
+                        val n = ds.read(buf, filled, buf.size - filled)
+                        if (n == C.RESULT_END_OF_INPUT) break
+                        if (n > 0) filled += n
+                    }
+                    PrefetchedChunk(startPos, buf, filled, null)
+                } catch (e: Exception) {
+                    PrefetchedChunk(startPos, EMPTY_BYTES, 0, e)
+                } finally {
+                    runCatching { ds?.close() }
+                }
+            }
+            pendingPrefetches.addLast(PendingPrefetch(startPos, nextLen, future))
+            nextPrefetchPosition += nextLen
+        }
     }
 
     /**
@@ -157,6 +235,7 @@ class ChunkedDataSource(
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (passthrough) return upstream.read(buffer, offset, length)
+        if (length == 0) return 0
         if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
 
         // A range that ends early is re-opened for the part that didn't
@@ -164,8 +243,39 @@ class ChunkedDataSource(
         // attempt limit is what stops a server that has decided to send
         // nothing from spinning here forever.
         repeat(MAX_EMPTY_RANGES) {
+            val cached = prefetchedBuffer
+            if (cached != null && prefetchedOffset < prefetchedLength) {
+                return copyFromPrefetched(cached, buffer, offset, length)
+            }
             if (chunkRemaining == 0L) {
                 closeChunk()
+                while (pendingPrefetches.isNotEmpty() && pendingPrefetches.first().startPosition < position) {
+                    pendingPrefetches.removeFirst().future.cancel(true)
+                }
+                val head = pendingPrefetches.firstOrNull()
+                if (head != null && head.startPosition == position) {
+                    pendingPrefetches.removeFirst()
+                    val result = try {
+                        head.future.get()
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw InterruptedIOException("chunk prefetch interrupted")
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (result != null && result.error == null && result.length > 0) {
+                        prefetchedBuffer = result.data
+                        prefetchedOffset = 0
+                        prefetchedLength = result.length
+                        chunkRemaining = result.length.toLong()
+                        fillPrefetchQueue()
+                        return copyFromPrefetched(result.data, buffer, offset, length)
+                    }
+                    // On error, clear the queue and fall back to synchronous openChunk()
+                    // so HTTP refusal/error reporting behaves identically.
+                    cancelPrefetch()
+                    prefetchCancelled = AtomicBoolean(false)
+                }
                 openChunk()
             }
             val read = upstream.read(buffer, offset, minOf(length.toLong(), chunkRemaining).toInt())
@@ -180,6 +290,37 @@ class ChunkedDataSource(
         return C.RESULT_END_OF_INPUT
     }
 
+    private fun copyFromPrefetched(cached: ByteArray, dest: ByteArray, offset: Int, length: Int): Int {
+        val toCopy = minOf(
+            length,
+            prefetchedLength - prefetchedOffset,
+            bytesRemaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        )
+        System.arraycopy(cached, prefetchedOffset, dest, offset, toCopy)
+        prefetchedOffset += toCopy
+        position += toCopy
+        chunkRemaining -= toCopy
+        bytesRemaining -= toCopy
+        if (prefetchedOffset >= prefetchedLength) {
+            prefetchedBuffer = null
+            prefetchedOffset = 0
+            prefetchedLength = 0
+            chunkRemaining = 0L
+        }
+        return toCopy
+    }
+
+    private fun cancelPrefetch() {
+        prefetchCancelled.set(true)
+        while (pendingPrefetches.isNotEmpty()) {
+            pendingPrefetches.removeFirst().future.cancel(true)
+        }
+        nextPrefetchPosition = -1L
+        prefetchedBuffer = null
+        prefetchedOffset = 0
+        prefetchedLength = 0
+    }
+
     private fun closeChunk() {
         if (chunkOpen) {
             upstream.close()
@@ -192,6 +333,7 @@ class ChunkedDataSource(
     override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
 
     override fun close() {
+        cancelPrefetch()
         closeChunk()
         baseSpec = null
         bytesRemaining = 0L
@@ -203,6 +345,23 @@ class ChunkedDataSource(
 
         /** Enough to ride out a truncated range, not enough to hang on a dead one. */
         const val MAX_EMPTY_RANGES = 3
+
+        /** Number of concurrent read-ahead chunks kept in flight. */
+        const val PREFETCH_SLOTS = 2
+
+        /** Hard memory cap per prefetched chunk slot (2 MB). */
+        const val MAX_PREFETCH_BYTES = 2L * 1024 * 1024
+
+        /** Hard total RAM cap across all queued prefetch slots (2 MB). */
+        const val MAX_TOTAL_PREFETCH_BYTES = 2L * 1024 * 1024
+
+        val EMPTY_BYTES = ByteArray(0)
+        val prefetchThreadId = AtomicInteger(0)
+        val chunkPrefetchExecutor = Executors.newFixedThreadPool(3) { runnable ->
+            Thread(runnable, "bitchord-chunk-prefetch-${prefetchThreadId.incrementAndGet()}").apply {
+                isDaemon = true
+            }
+        }
     }
 
     /** Wraps [upstream]'s sources so everything opened through it is ranged. */
@@ -210,8 +369,18 @@ class ChunkedDataSource(
         private val upstream: DataSource.Factory,
         private val chunkBytes: Long,
         private val initialChunkBytes: Long = chunkBytes,
+        /**
+         * Optional factory creating an independent [DataSource] per prefetched
+         * chunk (1-slot read-ahead). Must produce thread-safe separate instances.
+         */
+        private val prefetchUpstreamFactory: DataSource.Factory? = null,
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            ChunkedDataSource(upstream.createDataSource(), chunkBytes, initialChunkBytes)
+            ChunkedDataSource(
+                upstream.createDataSource(),
+                chunkBytes,
+                initialChunkBytes,
+                prefetchUpstreamFactory,
+            )
     }
 }

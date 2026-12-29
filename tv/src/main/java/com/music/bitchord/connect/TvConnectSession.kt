@@ -20,7 +20,7 @@ import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.playback.cast.RemoteSpeaker
-import com.music.bitchord.playback.playSongs
+import com.music.bitchord.ui.tv.player.playTvSongs
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
 import com.music.bitchord.playback.toggleAutoplay
@@ -272,7 +272,7 @@ internal class TvConnectSession(
         withController { c ->
             scope.launch {
                 c.repeatMode = Repeat.toPlayer(load.repeat)
-                c.playSongs(songs, targetIndex.coerceIn(songs.indices))
+                c.playTvSongs(songs, targetIndex.coerceIn(songs.indices))
                 c.seekTo(c.currentMediaItemIndex, load.positionMs.coerceAtLeast(0L))
                 if (!load.playing) c.pause()
                 publish(force = true)

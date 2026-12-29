@@ -98,6 +98,7 @@ import com.music.bitchord.ui.tv.LocalTvScreenVisible
 import com.music.bitchord.ui.tv.theme.TvDimensions
 import com.music.bitchord.ui.tv.theme.TvGlass
 import com.music.bitchord.ui.tv.theme.TvType
+import kotlinx.coroutines.delay
 import kotlin.math.floor
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1026,23 +1027,21 @@ fun TvActivityIndicator(
 ) {
     val visible = LocalTvScreenVisible.current
     val reduceAnimation = LocalTvPerformance.current.reduceAnimation
-    val step = if (visible && (!reduceAnimation || animateWhenReducedMotion)) {
-        val transition = rememberInfiniteTransition(label = "tvSpinner")
-        transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 8f,
-            animationSpec = infiniteRepeatable(tween(durationMillis = 840, easing = LinearEasing)),
-            label = "tvSpinnerStep",
-        )
-    } else {
-        null
+    val animating = visible && (!reduceAnimation || animateWhenReducedMotion)
+    var head by remember { mutableIntStateOf(0) }
+    LaunchedEffect(animating) {
+        if (!animating) return@LaunchedEffect
+        while (true) {
+            delay(105L)
+            head = (head + 1) % 8
+        }
     }
     Canvas(modifier = modifier.size(size)) {
-        val head = step?.let { floor(it.value).toInt() % 8 } ?: 0
+        val activeHead = if (animating) head else 0
         val radius = this.size.minDimension / 2f
         val stroke = radius * 0.2f
         for (i in 0 until 8) {
-            val distance = (head - i + 8) % 8
+            val distance = (activeHead - i + 8) % 8
             rotate(degrees = i * 45f) {
                 drawLine(
                     color = color.copy(alpha = 1f - distance * 0.1f),

@@ -21,34 +21,54 @@ object BetterLyrics {
     private const val BASE = "https://lyrics-api.boidu.dev/getLyrics"
     private const val PORTATO = "https://lyrics-api.boidu.dev/qq/getLyrics"
 
-    suspend fun lyrics(query: LyricsQuery): List<LyricLine>? = fetchVariants(BASE, query)
+    suspend fun lyrics(
+        query: LyricsQuery,
+        prioritizeSyllableSync: Boolean = false,
+    ): List<LyricLine>? = fetchVariants(BASE, query, prioritizeSyllableSync)
 
     suspend fun lyrics(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
-    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, album, durationMs))
+        prioritizeSyllableSync: Boolean = false,
+    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, album, durationMs), prioritizeSyllableSync)
 
     /** QQ Music's karaoke timings through BetterLyrics' Portato endpoint. */
-    suspend fun portato(query: LyricsQuery): List<LyricLine>? = fetchVariants(PORTATO, query)
+    suspend fun portato(
+        query: LyricsQuery,
+        prioritizeSyllableSync: Boolean = false,
+    ): List<LyricLine>? = fetchVariants(PORTATO, query, prioritizeSyllableSync)
 
     suspend fun portato(
         title: String,
         artist: String,
         durationMs: Long,
         album: String? = null,
-    ): List<LyricLine>? = portato(LyricsQuery.from(title, artist, album, durationMs))
+        prioritizeSyllableSync: Boolean = false,
+    ): List<LyricLine>? = portato(LyricsQuery.from(title, artist, album, durationMs), prioritizeSyllableSync)
 
     private suspend fun fetchVariants(
         endpoint: String,
         query: LyricsQuery,
+        prioritizeSyllableSync: Boolean,
+    ): List<LyricLine>? = fetchVariantsWith(query, prioritizeSyllableSync) { title, artist ->
+        fetch(endpoint, title, artist, query.durationMs, query.album)
+    }
+
+    suspend fun fetchVariantsWith(
+        query: LyricsQuery,
+        prioritizeSyllableSync: Boolean,
+        fetchVariant: suspend (title: String, artist: String) -> List<LyricLine>?,
     ): List<LyricLine>? {
+        var fallback: List<LyricLine>? = null
         for ((variantTitle, variantArtist) in query.queryVariants()) {
-            val found = fetch(endpoint, variantTitle, variantArtist, query.durationMs, query.album)
-            if (!found.isNullOrEmpty()) return found
+            val found = fetchVariant(variantTitle, variantArtist)
+            if (found.isNullOrEmpty()) continue
+            if (!prioritizeSyllableSync || found.hasWordSyncedLyrics()) return found
+            if (fallback == null) fallback = found
         }
-        return null
+        return fallback
     }
 
     private suspend fun fetch(

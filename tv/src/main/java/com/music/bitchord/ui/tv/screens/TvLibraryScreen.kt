@@ -37,7 +37,7 @@ import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.model.withoutVideos
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.PlayerState
-import com.music.bitchord.playback.playSongs
+import com.music.bitchord.ui.tv.player.playTvSongs
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvButton
@@ -98,7 +98,7 @@ fun TvLibraryScreen(
     val selected = categories.firstOrNull { it.key == selectedKey } ?: categories.first()
 
     val play: (List<Song>, Int) -> Unit = { songs, index ->
-        viewModel.viewModelScope.launch { mediaController?.playSongs(songs, index) }
+        viewModel.viewModelScope.launch { mediaController?.playTvSongs(songs, index) }
         onNavigateToNowPlaying()
     }
 

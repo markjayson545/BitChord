@@ -117,6 +117,21 @@ object VersionAudioAligner {
     }
 
     /**
+     * Stores a bi-directional alignment offset for [sourceVideoId] <-> [targetVideoId]
+     * (e.g. when rehydrating persisted offsets from `VersionChoiceStore`).
+     */
+    fun rememberOffsetMs(sourceVideoId: String, targetVideoId: String, offsetMs: Long) {
+        if (sourceVideoId.isBlank() || targetVideoId.isBlank() || sourceVideoId == targetVideoId) return
+        offsetCache[sourceVideoId to targetVideoId] = offsetMs
+        offsetCache[targetVideoId to sourceVideoId] = -offsetMs
+    }
+
+    /** Test-only helper to isolate alignment cache tests. */
+    internal fun clearOffsetCacheForTesting() {
+        offsetCache.clear()
+    }
+
+    /**
      * Calculates or retrieves the time offset (in milliseconds) from [sourceSong] to [targetSong].
      * Target timestamp = (source timestamp + offsetMs).
      *

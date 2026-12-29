@@ -77,6 +77,7 @@ fun TvNowPlayingPopup(
     playerState: PlayerState,
     onOpenNowPlaying: () -> Unit,
     modifier: Modifier = Modifier,
+    suppressVideo: Boolean = false,
 ) {
     val song = playerState.song ?: return
     val perf = LocalTvPerformance.current
@@ -94,6 +95,7 @@ fun TvNowPlayingPopup(
     val durationMs = playerState.durationMs
 
     val isVideoPlaying = song.isVideo &&
+        !suppressVideo &&
         MusicOnlyPlayback.showsPicture(song.videoId) &&
         song.videoId !in unavailableVideoIds
     var videoCaptions by remember(song.videoId) { mutableStateOf<List<LyricLine>?>(null) }
@@ -104,19 +106,13 @@ fun TvNowPlayingPopup(
         }
     }
 
-    // Keep lyrics fresh when audio tracks advance while the user is browsing.
-    LaunchedEffect(song.videoId, song.isVideo, durationMs, isVideoPlaying) {
-        if (!isVideoPlaying) {
-            viewModel.loadLyrics(
-                videoId = song.videoId,
-                title = song.title,
-                artist = song.artist,
-                durationMs = durationMs.takeIf { it > 0L } ?: song.durationMillis(),
-                album = song.albumName,
-                isVideo = song.isVideo,
-            )
-        }
-    }
+    // Keep lyrics fresh when audio tracks advance or lyric settings change while browsing.
+    TvLyricsLoaderEffect(
+        viewModel = viewModel,
+        song = song,
+        durationMs = durationMs,
+        showVideo = isVideoPlaying,
+    )
 
     val tickIntervalMs = if (perf.isLowRam) 500L else 200L
     // Lifecycle-gated playhead clock that stops completely when paused or backgrounded.
@@ -130,8 +126,8 @@ fun TvNowPlayingPopup(
         }
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                val carried = (System.nanoTime() - position.sampledAtNanos) / 1_000_000L
-                val next = (position.positionMs + carried.coerceAtLeast(0L))
+                val carried = ((System.nanoTime() - position.sampledAtNanos) / 1_000_000L).coerceIn(0L, 1_500L)
+                val next = (position.positionMs + carried)
                     .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
                 livePosMs = next
                 delay(tickIntervalMs)

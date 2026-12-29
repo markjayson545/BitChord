@@ -13,7 +13,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,7 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
-import com.music.bitchord.data.YtMusicRepository
+import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.data.LikeState
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.YouTubeVideoCaptions
@@ -55,7 +57,6 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.playback.PlayerState
-import com.music.bitchord.playback.VersionChoiceStore
 import com.music.bitchord.playback.karaoke.RemoteKaraokeClient
 import com.music.bitchord.playback.toggleAutoplay
 import com.music.bitchord.playback.toggleShuffle
@@ -146,25 +147,44 @@ fun TvNowPlayingScreen(
     val hasRemoteKaraoke = karaokeServerUrl.isNotBlank()
     val karaokeAvailable = karaokeFeature && hasRemoteKaraoke
     val guestWebEnabled by TvSettings.guestWebEnabled.collectAsStateWithLifecycle()
+    val connectEnabled by LanConnect.enabled.collectAsStateWithLifecycle()
+    val connectPeers by LanConnect.peers.collectAsStateWithLifecycle()
+    val connectSpeakerPeer by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+    val devicesMenuValue = remember(connectEnabled, connectPeers, connectSpeakerPeer) {
+        val speaker = connectSpeakerPeer?.let { id -> connectPeers.firstOrNull { it.id == id } }
+        when {
+            speaker != null -> speaker.name
+            connectPeers.isNotEmpty() -> "${connectPeers.size} connected"
+            connectEnabled -> "Ready"
+            else -> "Off"
+        }
+    }
+    var guestQrOverlayVisible by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(guestWebEnabled) {
+        if (!guestWebEnabled) guestQrOverlayVisible = false
+    }
     val unavailableVideoIds by MusicVideoEngine.unavailableVideoIds.collectAsStateWithLifecycle()
     val videoQuality by MusicVideoEngine.quality.collectAsStateWithLifecycle()
+    val preferMusicOnly by AppSettings.preferMusicOnly.collectAsStateWithLifecycle()
     // (versionSwitcher is a parameter — see the hoist note above.)
 
     LaunchedEffect(song.videoId) {
         versionSwitcher.onTrackChanged(song.videoId)
     }
-    // Opportunistic metadata-only counterpart lookup shortly after track start,
-    // so Switch-to-Video skips the resolveVideo() round-trip when pressed.
-    LaunchedEffect(song.videoId, song.isVideo) {
-        if (!song.isVideo && VersionChoiceStore.counterpartOf(song.videoId) == null) {
-            delay(1_200L)
-            runCatching { YtMusicRepository.resolveVideo(song) }
+    // Opportunistic symmetric counterpart lookup + audio/alignment warm shortly after track start,
+    // so Music <-> Video toggles skip cold resolution and alignment measurement when pressed.
+    LaunchedEffect(song.videoId, song.isVideo, preferMusicOnly, mediaController) {
+        if (!versionSwitcher.canSwitchVersion(song) || preferMusicOnly || versionSwitcher.isMissingCounterpart(song)) {
+            return@LaunchedEffect
         }
+        delay(1_200L)
+        versionSwitcher.warmOpportunisticCounterpart(song, mediaController, context)
     }
 
     val showVideo = song.isVideo &&
         MusicOnlyPlayback.showsPicture(song.videoId) &&
-        song.videoId !in unavailableVideoIds
+        song.videoId !in unavailableVideoIds &&
+        !versionSwitcher.shouldSuppressVideoPicture(song)
     var videoRendered by remember(song.videoId, showVideo) { mutableStateOf(false) }
 
     var videoCaptions by remember(song.videoId) { mutableStateOf<List<LyricLine>?>(null) }
@@ -175,18 +195,12 @@ fun TvNowPlayingScreen(
             videoCaptions = YouTubeVideoCaptions.captions(song.videoId)
         }
     }
-    LaunchedEffect(song.videoId, song.isVideo, durationMs, showVideo) {
-        if (!showVideo) {
-            viewModel.loadLyrics(
-                videoId = song.videoId,
-                title = song.title,
-                artist = song.artist,
-                durationMs = durationMs.takeIf { it > 0L } ?: song.durationMillis(),
-                album = song.albumName,
-                isVideo = song.isVideo,
-            )
-        }
-    }
+    TvLyricsLoaderEffect(
+        viewModel = viewModel,
+        song = song,
+        durationMs = durationMs,
+        showVideo = showVideo,
+    )
 
     var lyricsHidden by rememberSaveable { mutableStateOf(false) }
     val activeLyrics = if (showVideo) videoCaptions else lyrics
@@ -213,13 +227,19 @@ fun TvNowPlayingScreen(
     val karaokeButtonFocus = remember { FocusRequester() }
     val vocalSliderFocus = remember { FocusRequester() }
 
-    val onToggleVersion: () -> Unit = {
-        mediaController?.let { controller ->
-            scope.launch { versionSwitcher.toggleVersion(song, controller, context) }
+    val canSwitchVersion = versionSwitcher.canSwitchVersion(song)
+    val missingVersion = versionSwitcher.isMissingCounterpart(song)
+    val onToggleVersion: (() -> Unit)? = if (canSwitchVersion) {
+        {
+            mediaController?.let { controller ->
+                scope.launch { versionSwitcher.toggleVersion(song, controller, context) }
+            }
+            inputTicks.trySend(Unit)
         }
-        inputTicks.trySend(Unit)
+    } else {
+        null
     }
-    val isVideoMode = !versionSwitcher.isAudioVersion(song)
+    val isVideoMode = versionSwitcher.isVideoDisplayed(song)
     val videoQualityBadge = if (isVideoMode) {
         (videoQuality.held ?: videoQuality.activeHeight)?.let(::tvVideoQualityLabel)
             ?.takeIf { it.length <= 4 }
@@ -377,6 +397,8 @@ fun TvNowPlayingScreen(
             animateFloatAsState(if (upNextOpen) 0.12f else 1f, tween(280), label = "stageDim")
         }
         if (showVideo) {
+            val isSwitchingIntoThisVideo = versionSwitcher.switchingToVideo ||
+                versionSwitcher.lastSwitchedToVideoId == song.videoId
             // No graphicsLayer on the video: an animated alpha over the
             // fullscreen TextureView forces offscreen compositing of every
             // decoded frame. The Up Next dim is a plain scrim layer instead.
@@ -384,7 +406,12 @@ fun TvNowPlayingScreen(
                 videoId = song.videoId,
                 artworkUrl = song.thumbnailUrl,
                 rendered = videoRendered,
-                onRenderedChanged = { videoRendered = it },
+                onRenderedChanged = { rendered ->
+                    videoRendered = rendered
+                    if (rendered) versionSwitcher.onVideoRendered(song.videoId)
+                },
+                loadingLabel = if (isSwitchingIntoThisVideo) "Switching to video…" else "Loading video…",
+                delayLoadingPill = true,
             )
             if (dim < 1f) {
                 Box(
@@ -438,6 +465,7 @@ fun TvNowPlayingScreen(
                 lyricsOn = showLyrics,
                 isVideoMode = isVideoMode,
                 switchingVersion = versionSwitcher.isSwitching,
+                missingVersion = missingVersion,
                 onToggleVersion = onToggleVersion,
                 onVersionFocus = {
                     mediaController?.let { controller ->
@@ -452,10 +480,6 @@ fun TvNowPlayingScreen(
                     }
                 },
                 qualityBadge = videoQualityBadge,
-                onOpenQuality = {
-                    sheet = PlayerSheet.Quality
-                    inputTicks.trySend(Unit)
-                },
                 karaokeAvailable = karaokeAvailable,
                 karaokeOn = karaokeEnabled,
                 vocalLevel = karaokeMix.vocals,
@@ -473,8 +497,6 @@ fun TvNowPlayingScreen(
                 onToggleLyrics = { lyricsHidden = !lyricsHidden },
                 onToggleKaraoke = toggleKaraoke,
                 onToggleUpNext = { upNextOpen = !upNextOpen },
-                onOpenDevices = { sheet = PlayerSheet.Devices },
-                onShowGuestQr = if (guestWebEnabled) onShowGuestQr else null,
                 onMore = { sheet = PlayerSheet.Menu },
                 upNext = {
                     TvUpNext(
@@ -507,46 +529,46 @@ fun TvNowPlayingScreen(
             )
         }
 
-        AnimatedVisibility(
-            visible = karaokeAvailable && karaokeEnabled && controlsVisible && !upNextOpen,
-            enter = if (perf.reduceAnimation) EnterTransition.None else fadeIn(tween(180)) + androidx.compose.animation.slideInHorizontally(tween(220)) { it / 2 },
-            exit = if (perf.reduceAnimation) ExitTransition.None else fadeOut(tween(160)) + androidx.compose.animation.slideOutHorizontally(tween(180)) { it / 2 },
+        Column(
             modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 22.dp, bottom = 54.dp),
+                .align(Alignment.TopEnd)
+                .padding(top = 24.dp, end = 45.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            TvVocalSideSlider(
-                vocalLevel = karaokeMix.vocals,
-                focusRequester = vocalSliderFocus,
-                onAdjustVocals = adjustVocals,
-                onToggleMuteVocals = toggleMuteVocals,
-                onReturnFocus = {
-                    runCatching { karaokeButtonFocus.requestFocus() }
-                        .onFailure { runCatching { scrubberFocus.requestFocus() } }
-                },
-            )
-        }
-
-        if (karaokeEnabled) {
-            TvKaraokeStatusPill(
-                status = karaokeStatus,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 24.dp, end = 45.dp),
-            )
-        }
-
-        if (versionSwitcher.isSwitching) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.42f)),
-                contentAlignment = Alignment.Center,
+            AnimatedVisibility(
+                visible = karaokeAvailable && karaokeEnabled && controlsVisible && !upNextOpen,
+                enter = if (perf.reduceAnimation) EnterTransition.None else fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 2 },
+                exit = if (perf.reduceAnimation) ExitTransition.None else fadeOut(tween(160)) + slideOutVertically(tween(180)) { -it / 2 },
             ) {
-                TvLoadingPill(
-                    label = if (versionSwitcher.switchingToVideo) "Switching to video…" else "Switching to music…",
+                TvVocalOverlayPill(
+                    vocalLevel = karaokeMix.vocals,
+                    focusRequester = vocalSliderFocus,
+                    onAdjustVocals = adjustVocals,
+                    onToggleMuteVocals = toggleMuteVocals,
+                    onReturnFocus = {
+                        runCatching { karaokeButtonFocus.requestFocus() }
+                            .onFailure { runCatching { scrubberFocus.requestFocus() } }
+                    },
                 )
             }
+            if (karaokeEnabled) {
+                TvKaraokeStatusPill(status = karaokeStatus)
+            }
+            AnimatedVisibility(
+                visible = guestWebEnabled && guestQrOverlayVisible && !upNextOpen,
+                enter = if (perf.reduceAnimation) EnterTransition.None else fadeIn(tween(180)),
+                exit = if (perf.reduceAnimation) ExitTransition.None else fadeOut(tween(160)),
+            ) {
+                TvGuestQrOverlay()
+            }
+        }
+
+        if (versionSwitcher.isSwitching && versionSwitcher.showSwitchingPill && !(showVideo && !videoRendered)) {
+            TvLoadingPill(
+                label = if (versionSwitcher.switchingToVideo) "Switching to video…" else "Switching to music…",
+                modifier = Modifier.align(Alignment.Center),
+            )
         }
 
         TvFlashGlyph(
@@ -567,6 +589,18 @@ fun TvNowPlayingScreen(
             isVideoVersion = isVideoMode,
             versionMissing = versionSwitcher.isMissingCounterpart(song),
             showVideoQuality = showVideo,
+            onOpenDevices = if (connectEnabled || connectSpeakerPeer != null) {
+                { sheet = PlayerSheet.Devices }
+            } else {
+                null
+            },
+            devicesValue = devicesMenuValue,
+            guestQrVisible = guestQrOverlayVisible,
+            onToggleGuestQr = if (guestWebEnabled) {
+                { guestQrOverlayVisible = !guestQrOverlayVisible }
+            } else {
+                null
+            },
             onDismiss = { sheet = null },
         )
         PlayerSheet.Quality -> com.music.bitchord.ui.tv.dialogs.TvPlayerQualityDialog(

@@ -44,17 +44,42 @@ object LyricsPlus {
     suspend fun lyrics(
         query: LyricsQuery,
         isrc: String? = null,
+        prioritizeSyllableSync: Boolean = false,
+    ): List<LyricLine>? = lyricsWith(query, isrc, prioritizeSyllableSync) { title, artist, reqIsrc ->
+        raceMirrors(query, title, artist, reqIsrc, prioritizeSyllableSync)
+    }
+
+    internal suspend fun lyricsWith(
+        query: LyricsQuery,
+        isrc: String? = null,
+        prioritizeSyllableSync: Boolean = false,
+        lookupVariant: suspend (title: String, artist: String, isrc: String?) -> List<LyricLine>?,
     ): List<LyricLine>? {
-        val variants = if (!isrc.isNullOrBlank()) {
-            listOf(query.uploadCleanedTitle to query.searchArtist)
-        } else {
-            query.queryVariants()
+        val attempts = buildList {
+            if (!isrc.isNullOrBlank()) {
+                add(Triple(query.uploadCleanedTitle, query.searchArtist, isrc))
+                // When syllable sync is preferred, an ISRC-constrained pass that
+                // returns only line-synced lyrics (or misses) still gets to try
+                // name-based variants without the ISRC constraint.
+                if (prioritizeSyllableSync) {
+                    query.queryVariants().forEach { (variantTitle, variantArtist) ->
+                        add(Triple(variantTitle, variantArtist, null))
+                    }
+                }
+            } else {
+                query.queryVariants().forEach { (variantTitle, variantArtist) ->
+                    add(Triple(variantTitle, variantArtist, null))
+                }
+            }
         }
-        for ((variantTitle, variantArtist) in variants) {
-            val found = raceMirrors(query, variantTitle, variantArtist, isrc)
-            if (!found.isNullOrEmpty()) return found
+        var fallback: List<LyricLine>? = null
+        for ((variantTitle, variantArtist, reqIsrc) in attempts) {
+            val found = lookupVariant(variantTitle, variantArtist, reqIsrc)
+            if (found.isNullOrEmpty()) continue
+            if (!prioritizeSyllableSync || found.hasWordSyncedLyrics()) return found
+            if (fallback == null) fallback = found
         }
-        return null
+        return fallback
     }
 
     suspend fun lyrics(
@@ -63,37 +88,54 @@ object LyricsPlus {
         durationMs: Long,
         album: String? = null,
         isrc: String? = null,
-    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, album, durationMs), isrc)
+        prioritizeSyllableSync: Boolean = false,
+    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, album, durationMs), isrc, prioritizeSyllableSync)
 
     private suspend fun raceMirrors(
         query: LyricsQuery,
         title: String,
         artist: String,
         isrc: String?,
-    ): List<LyricLine>? = coroutineScope {
+        prioritizeSyllableSync: Boolean,
+    ): List<LyricLine>? {
         val hosts = lastGood.get()
             ?.let { listOf(it) + MIRRORS.filterNot { mirror -> mirror == it } }
             ?: MIRRORS
+        val winner = raceMirrorCalls(hosts, prioritizeSyllableSync) { host ->
+            fetch(host, query, title, artist, isrc)
+        } ?: return null
+        lastGood.set(winner.first)
+        return winner.second
+    }
 
+    /**
+     * Races [hosts] concurrently. Without [prioritizeSyllableSync], the first
+     * non-empty reply wins; with it on, a line-synced reply is held as a
+     * fallback while remaining mirrors may still return word-by-word lyrics.
+     */
+    suspend fun raceMirrorCalls(
+        hosts: List<String>,
+        prioritizeSyllableSync: Boolean,
+        fetchHost: suspend (String) -> List<LyricLine>?,
+    ): Pair<String, List<LyricLine>>? = coroutineScope {
         val pending = hosts.map { host ->
-            host to async(Dispatchers.IO) { fetch(host, query, title, artist, isrc) }
+            host to async(Dispatchers.IO) { fetchHost(host) }
         }.toMutableList()
 
-        // Take the first mirror to answer with something usable rather than
-        // the first to answer at all — a mirror that 404s this track shouldn't
-        // beat one that has it.
+        var fallback: Pair<String, List<LyricLine>>? = null
         try {
             while (pending.isNotEmpty()) {
                 val (host, lines) = select {
                     pending.forEach { (host, job) -> job.onAwait { host to it } }
                 }
                 pending.removeAll { it.first == host }
-                if (!lines.isNullOrEmpty()) {
-                    lastGood.set(host)
-                    return@coroutineScope lines
+                if (lines.isNullOrEmpty()) continue
+                if (!prioritizeSyllableSync || lines.hasWordSyncedLyrics()) {
+                    return@coroutineScope host to lines
                 }
+                if (fallback == null) fallback = host to lines
             }
-            null
+            fallback
         } finally {
             pending.forEach { it.second.cancel() }
         }

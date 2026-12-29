@@ -117,6 +117,7 @@ import com.music.bitchord.data.lyrics.EmbeddedLyrics
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.data.lyrics.LyricsSource
+import com.music.bitchord.data.model.MusicVideoType
 import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PlaybackSourceType
 import com.music.bitchord.data.model.QueueEntryIdentity
@@ -167,6 +168,8 @@ import com.music.bitchord.data.sources.TrackMatcher
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
 import com.music.bitchord.playback.smart.VersionAudioAligner
 import com.music.bitchord.ui.player.KaraokeStatus
+import android.app.ActivityManager
+import com.music.bitchord.ui.player.MusicVideoEngine
 import com.music.bitchord.ui.player.MusicVideoLimits
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.hapticsFor
@@ -240,6 +243,16 @@ const val EXTRA_BOUNDED_CONTEXT_CONTINUATION = "bitchord.boundedContext.continua
 /** Session command used to smoothly swap the current track's version (film vs release). */
 const val ACTION_SWAP_VERSION = "com.music.bitchord.action.SWAP_VERSION"
 const val EXTRA_SWAP_MEDIA_ITEM = "bitchord.swap.media_item"
+
+/** Session command used to replace an upcoming queued item with its audio/video counterpart before playback reaches it. */
+const val ACTION_REPLACE_QUEUED_VERSION = "com.music.bitchord.action.REPLACE_QUEUED_VERSION"
+const val EXTRA_REPLACE_QUEUE_INDEX = "replace_queue_index"
+const val EXTRA_REPLACE_EXPECTED_ID = "replace_expected_id"
+
+/** Session command used to pre-compute version waveform alignment in the background without blocking playback. */
+const val ACTION_WARM_VERSION_ALIGNMENT = "com.music.bitchord.action.WARM_VERSION_ALIGNMENT"
+const val EXTRA_ALIGN_SOURCE_ID = "align_source_id"
+const val EXTRA_ALIGN_TARGET_ID = "align_target_id"
 
 /** Session command used by the media notification's and the 4×1 widget's Favorite button. */
 /** How long the service may stay in the foreground, paused, while the watch plays. */
@@ -1963,6 +1976,8 @@ class PlaybackService : MediaLibraryService() {
     private val commitRadioQueueCommand = SessionCommand(ACTION_COMMIT_RADIO_QUEUE, Bundle.EMPTY)
     private val upgradeQualityCommand = SessionCommand(ACTION_UPGRADE_QUALITY, Bundle.EMPTY)
     private val swapVersionCommand = SessionCommand(ACTION_SWAP_VERSION, Bundle.EMPTY)
+    private val replaceQueuedVersionCommand = SessionCommand(ACTION_REPLACE_QUEUED_VERSION, Bundle.EMPTY)
+    private val warmVersionAlignmentCommand = SessionCommand(ACTION_WARM_VERSION_ALIGNMENT, Bundle.EMPTY)
     private val queueDragCommand = SessionCommand(ACTION_QUEUE_DRAG, Bundle.EMPTY)
     private val queueMoveToUserCommand = SessionCommand(ACTION_QUEUE_MOVE_TO_USER, Bundle.EMPTY)
     private val queueReplayHistoryCommand = SessionCommand(ACTION_QUEUE_REPLAY_HISTORY, Bundle.EMPTY)
@@ -3906,21 +3921,90 @@ class PlaybackService : MediaLibraryService() {
 
     private var versionSwapJob: Job? = null
     private var versionSwapGeneration = 0
+    private var warmVersionAlignmentJob: Job? = null
+
+    private fun cancelInFlightVersionSwap() {
+        val wasRunning = versionSwapJob?.isActive == true
+        versionSwapJob?.cancel()
+        versionSwapJob = null
+        if (wasRunning) {
+            swappingMediaId = null
+            AppSettings.versionAlignmentInProgress.value = false
+            AppSettings.smartMixInProgress.value = false
+            loudnessA.setBlendTrim(1f)
+            loudnessB.setBlendTrim(1f)
+            player?.volume = 1f
+            spare?.let {
+                it.stop()
+                it.clearMediaItems()
+                it.volume = 1f
+            }
+        }
+    }
+
+    private fun warmVersionAlignmentInBackground(sourceId: String, targetId: String) {
+        if (!AppSettings.smartVersionAlignment.value) return
+        if (sourceId.isBlank() || targetId.isBlank() || sourceId == targetId) return
+        if (YtMusicRepository.versionTimeMap(sourceId, targetId) != null) return
+        if (VersionAudioAligner.getCachedOffsetMs(sourceId, targetId) != null) return
+
+        // Skip background FFT alignment on severe low-RAM devices or low-tier TVs actively decoding video.
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val totalMb = if (am != null) memInfo.totalMem / (1024L * 1024L) else 4096L
+        if (am?.isLowRamDevice == true || totalMb < 1400L) return
+        if (MusicVideoLimits.useCompactBuffer &&
+            (MusicVideoLimits.autoHeightCap ?: 1080) <= 480 &&
+            MusicVideoEngine.shownVideoId.value != null
+        ) {
+            return
+        }
+
+        val currentItem = player?.currentMediaItem ?: return
+        if (currentItem.mediaId != sourceId) return
+        val sourceSong = currentItem.toSong()
+        val targetSong = VersionChoiceStore.counterpartOf(sourceId)
+            ?.takeIf { it.videoId == targetId }
+            ?: Song(
+                videoId = targetId,
+                title = sourceSong.title,
+                artist = sourceSong.artist,
+                thumbnailUrl = null,
+            )
+
+        warmVersionAlignmentJob?.cancel()
+        warmVersionAlignmentJob = scope.launch(Dispatchers.IO) {
+            runCatching {
+                val measured = measureVersionAlignmentAsync(sourceSong, targetSong).await()
+                if (measured != null) {
+                    VersionChoiceStore.recordAlignment(
+                        fromId = sourceId,
+                        toId = targetId,
+                        measuredOffsetMs = measured,
+                    )
+                }
+            }
+        }
+    }
 
     /**
      * Seamlessly transitions between two versions/sources of the same track
      * (e.g. switching between YouTube film/video audio and release FLAC/streaming audio)
      * using a smooth equal-power crossfade across the two ExoPlayers so there is zero
      * audible stutter, gap, pause or loading hiccup.
+     *
+     * Returns `true` if the swap was accepted and started, or `false` if deferred/rejected
+     * (e.g. Listen Together party, Automix mid-transition, or remote speaker active).
      */
     private fun smoothSwapCurrentTrackVersion(
         targetMediaItem: MediaItem,
         onSwapCommitted: (() -> Unit)? = null,
-    ) {
-        val activePlayer = player ?: return
+    ): Boolean {
+        val activePlayer = player ?: return false
         val currentIndex = activePlayer.currentMediaItemIndex
-        if (currentIndex !in 0 until activePlayer.mediaItemCount) return
-        val currentItem = activePlayer.currentMediaItem ?: return
+        if (currentIndex !in 0 until activePlayer.mediaItemCount) return false
+        val currentItem = activePlayer.currentMediaItem ?: return false
         // Listen Together plays the one track every member has, and a version
         // swap is a purely local choice about which cut of it to hear — see
         // [ListenTogether]'s own note on why Automix stays off in a party for
@@ -3928,7 +4012,7 @@ class PlaybackService : MediaLibraryService() {
         // command can still arrive from a controller that predates the hide.
         if (ListenTogether.state.value.inParty) {
             TrackLog.d("BitChord", "version swap ignored: in a Listen Together party", about = currentItem.mediaId)
-            return
+            return false
         }
         // Never while Automix is mid-blend: both fades share the same
         // active/standby pair, and starting a version swap here would tear
@@ -3937,23 +4021,26 @@ class PlaybackService : MediaLibraryService() {
         // guarded symmetrically in [createCrossfadeController].
         if (crossfade?.isTransitioning() == true) {
             TrackLog.d("BitChord", "version swap deferred: Automix is mid-transition", about = currentItem.mediaId)
-            return
+            return false
         }
         // A receiver or watch owns the audio path; swapping the local player
         // underneath it would restart/desync the remote stream.
         if (shouldDeferVersionSwap(remoteSpeakerActive = speakers.active)) {
             TrackLog.d("BitChord", "version swap deferred: remote speaker is active", about = currentItem.mediaId)
-            return
+            return false
         }
 
         val sourceSong = currentItem.toSong()
         val targetSong = targetMediaItem.toSong()
+        if (sourceSong.videoId == targetSong.videoId && sourceSong.isVideo == targetSong.isVideo) {
+            return false
+        }
         // YouTube's own map for an officially paired cut, which needs nothing
         // fetched or measured — so it is used whether or not smart alignment
         // is on, and the measurement is skipped.
         val officialMap = YtMusicRepository.versionTimeMap(sourceSong.videoId, targetSong.videoId)
-        // TV skips the measurement wait (see MusicVideoLimits): an offset
-        // measured over fetched heads costs seconds before anything switches.
+        // TV skips the blocking measurement wait (see MusicVideoLimits) but still
+        // applies any cached/persisted offset from background measurement.
         val measureAlignment = officialMap == null && AppSettings.smartVersionAlignment.value &&
             !MusicVideoLimits.skipAlignmentMeasure
         // Every committed swap is a durable choice, whichever path commits it.
@@ -3977,21 +4064,24 @@ class PlaybackService : MediaLibraryService() {
             }
             try {
                 val startPosition = activePlayer.currentPosition
-                val alignmentOffsetMs = if (measureAlignment) {
-                    prepareVersionAlignment(sourceSong, targetSong, startPosition)
-                } else {
-                    0L
+                val alignmentOffsetMs = when {
+                    measureAlignment -> prepareVersionAlignment(sourceSong, targetSong, startPosition)
+                    officialMap == null -> VersionAudioAligner.getCachedOffsetMs(sourceSong.videoId, targetSong.videoId) ?: 0L
+                    else -> 0L
                 }
                 // Where a moment of the playing cut lands in the other one. A
                 // measured offset is one shift for the whole track; YouTube's
                 // map is per stretch, so a skit mid-video maps correctly too.
-                val alignedPosition: (Long) -> Long = if (officialMap != null) {
-                    { pos -> officialMap.map(pos).coerceAtLeast(0L) }
-                } else {
-                    { pos -> (pos + alignmentOffsetMs).coerceAtLeast(0L) }
+                val alignedPosition: (Long, Long) -> Long = { pos, targetDurMs ->
+                    val raw = if (officialMap != null) {
+                        officialMap.map(pos).coerceAtLeast(0L)
+                    } else {
+                        (pos + alignmentOffsetMs).coerceAtLeast(0L)
+                    }
+                    if (targetDurMs > 0L) raw.coerceAtMost((targetDurMs - 500L).coerceAtLeast(0L)) else raw
                 }
                 if (officialMap != null) {
-                    val mapped = alignedPosition(startPosition)
+                    val mapped = alignedPosition(startPosition, 0L)
                     VersionAudioAligner.publishPhase(
                         VersionAudioAligner.beginAttempt(sourceSong.videoId, targetSong.videoId),
                         VersionAudioAligner.CutPhase.ALIGNED,
@@ -4004,9 +4094,13 @@ class PlaybackService : MediaLibraryService() {
                     )
                 }
 
-                if (player !== activePlayer ||
-                    activePlayer.currentMediaItemIndex != currentIndex ||
-                    activePlayer.currentMediaItem?.mediaId != sourceSong.videoId
+                if (!isVersionSwapStillValid(
+                        playerMatches = player === activePlayer,
+                        currentIndex = activePlayer.currentMediaItemIndex,
+                        expectedIndex = currentIndex,
+                        currentMediaId = activePlayer.currentMediaItem?.mediaId,
+                        expectedMediaId = sourceSong.videoId,
+                    )
                 ) {
                     swappingMediaId = null
                     return@launch
@@ -4020,7 +4114,7 @@ class PlaybackService : MediaLibraryService() {
                     (activePlayer.isPlaying || activePlayer.playbackState == Player.STATE_READY)
 
                 if (!canCrossfade || standbyPlayer == null) {
-                    val pos = alignedPosition(activePlayer.currentPosition)
+                    val pos = alignedPosition(activePlayer.currentPosition, 0L)
                     val wasPlaying = activePlayer.playWhenReady
                     activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
                     activePlayer.seekTo(currentIndex, pos)
@@ -4031,12 +4125,12 @@ class PlaybackService : MediaLibraryService() {
                     return@launch
                 }
 
-                // Build replacement playlist for standby player
+                // Build replacement playlist for standby player (must stay on ExoPlayer main thread).
                 val newItems = (0 until activePlayer.mediaItemCount).map { i ->
                     if (i == currentIndex) targetMediaItem else activePlayer.getMediaItemAt(i)
                 }
                 val wasPlaying = activePlayer.playWhenReady
-                val alignedStartPos = alignedPosition(activePlayer.currentPosition)
+                val alignedStartPos = alignedPosition(activePlayer.currentPosition, 0L)
 
             // Reset and configure standby player
             standbyPlayer.stop()
@@ -4058,10 +4152,15 @@ class PlaybackService : MediaLibraryService() {
             val timeoutAt = SystemClock.elapsedRealtime() + 7_000L
             var isReady = false
             while (isActive && SystemClock.elapsedRealtime() < timeoutAt) {
-                if (player !== activePlayer ||
-                    activePlayer.currentMediaItemIndex != currentIndex
+                if (!isVersionSwapStillValid(
+                        playerMatches = player === activePlayer,
+                        currentIndex = activePlayer.currentMediaItemIndex,
+                        expectedIndex = currentIndex,
+                        currentMediaId = activePlayer.currentMediaItem?.mediaId,
+                        expectedMediaId = sourceSong.videoId,
+                    )
                 ) {
-                    // Active player moved to another track or was changed
+                    // Active player moved to another track or a new queue replaced it
                     standbyPlayer.stop()
                     standbyPlayer.clearMediaItems()
                     standbyPlayer.volume = 1f
@@ -4079,13 +4178,13 @@ class PlaybackService : MediaLibraryService() {
                 delay(20)
             }
 
-            if (!isReady) {
-                TrackLog.w("BitChord", "version swap standby player failed to prepare, applying directly", about = mediaId)
+            val standbyDur = standbyPlayer.duration.takeIf { it > 0L } ?: 0L
+            fun fallbackDirectSwap() {
                 standbyPlayer.stop()
                 standbyPlayer.clearMediaItems()
                 standbyPlayer.volume = 1f
                 swappingMediaId = null
-                val pos = alignedPosition(activePlayer.currentPosition)
+                val pos = alignedPosition(activePlayer.currentPosition, standbyDur)
                 activePlayer.replaceMediaItem(currentIndex, targetMediaItem)
                 activePlayer.seekTo(currentIndex, pos)
                 if (wasPlaying) activePlayer.play()
@@ -4097,11 +4196,16 @@ class PlaybackService : MediaLibraryService() {
                     alreadyAudible = true,
                 )
                 refreshCustomLayouts()
+            }
+
+            if (!isReady) {
+                TrackLog.w("BitChord", "version swap standby player failed to prepare, applying directly", about = mediaId)
+                fallbackDirectSwap()
                 return@launch
             }
 
             // Sync playback position with exact live position right before starting playback on standby
-            standbyPlayer.seekTo(currentIndex, alignedPosition(activePlayer.currentPosition))
+            standbyPlayer.seekTo(currentIndex, alignedPosition(activePlayer.currentPosition, standbyDur))
 
             val willPlay = wasPlaying && activePlayer.playWhenReady
             if (willPlay) {
@@ -4117,16 +4221,22 @@ class PlaybackService : MediaLibraryService() {
                     delay(10)
                 }
                 if (standbyPlayer.isPlaying) {
-                    val targetNow = alignedPosition(activePlayer.currentPosition)
+                    val targetNow = alignedPosition(activePlayer.currentPosition, standbyDur)
                     val drift = kotlin.math.abs(standbyPlayer.currentPosition - targetNow)
-                    // On compact (TV) builds skip the redundant second seek when already close.
-                    if (!MusicVideoLimits.useCompactBuffer || drift > 80L) {
+                    // Tight TV phase lock (25ms) avoids audible flam/lag at crossfade entry.
+                    if (!MusicVideoLimits.useCompactBuffer || drift > 25L) {
                         standbyPlayer.seekTo(currentIndex, targetNow)
-                        val resyncTimeout = SystemClock.elapsedRealtime() + 300L
+                        val resyncTimeout = SystemClock.elapsedRealtime() + 400L
                         while (isActive && standbyPlayer.playbackState != Player.STATE_READY && SystemClock.elapsedRealtime() < resyncTimeout) {
                             delay(10)
                         }
                     }
+                }
+                // Never crossfade into a still-buffering standby deck (causes audible drop-out).
+                if (standbyPlayer.playbackState != Player.STATE_READY) {
+                    TrackLog.w("BitChord", "version swap standby still buffering after resync, applying directly", about = mediaId)
+                    fallbackDirectSwap()
+                    return@launch
                 }
             } else {
                 // Paused swap: nothing is running on either side, so the first
@@ -4160,7 +4270,14 @@ class PlaybackService : MediaLibraryService() {
                     val elapsed = SystemClock.elapsedRealtime() - fadeStart
                     val progress = (elapsed.toFloat() / swapCrossfadeMs).coerceIn(0f, 1f)
 
-                    if (player !== activePlayer || activePlayer.currentMediaItemIndex != currentIndex) {
+                    if (!isVersionSwapStillValid(
+                            playerMatches = player === activePlayer,
+                            currentIndex = activePlayer.currentMediaItemIndex,
+                            expectedIndex = currentIndex,
+                            currentMediaId = activePlayer.currentMediaItem?.mediaId,
+                            expectedMediaId = sourceSong.videoId,
+                        )
+                    ) {
                         standbyPlayer.stop()
                         standbyPlayer.clearMediaItems()
                         standbyPlayer.volume = 1f
@@ -4204,6 +4321,7 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         }
+        return true
     }
 
     /**
@@ -5122,6 +5240,9 @@ class PlaybackService : MediaLibraryService() {
 
     /** Clears local bounded state before a non-context queue replaces the player. */
     private fun clearBoundedContext() {
+        cancelInFlightVersionSwap()
+        warmVersionAlignmentJob?.cancel()
+        warmVersionAlignmentJob = null
         boundedEditState = BoundedQueueEdits.invalidateContext(boundedEditState)
         boundedContextRequest?.handoffToken?.let(BoundedContextRequests::discard)
         boundedCanonicalJob?.cancel()
@@ -5895,6 +6016,8 @@ class PlaybackService : MediaLibraryService() {
         alreadyAudible: Boolean = false,
     ) {
         val exoPlayer = player ?: return
+        warmVersionAlignmentJob?.cancel()
+        warmVersionAlignmentJob = null
         syncKaraoke()
         syncBoundedContextCursor(exoPlayer, mediaItem)
         if (boundedContextWindow != null && !ListenTogether.state.value.inParty) {
@@ -9128,7 +9251,9 @@ class PlaybackService : MediaLibraryService() {
 
     private fun applyMusicOnly(exoPlayer: ExoPlayer, index: Int, item: MediaItem, video: Song, audio: Song) {
         TrackLog.d("BitChord", "music-only: playing '${audio.title}' (${audio.videoId})", about = video.videoId)
-        YtMusicRepository.rememberVideoVersion(audio.videoId, video)
+        if (video.musicVideoType == MusicVideoType.OMV) {
+            YtMusicRepository.rememberVideoVersion(audio.videoId, video)
+        }
         val replacement = QueueShuffle.withQueueMetadata(
             audio.asMusicOnlyOf(video).toMediaItem(),
             newCanonicalIndex = item.canonicalIndex,
@@ -9148,6 +9273,65 @@ class PlaybackService : MediaLibraryService() {
             val mapped = YtMusicRepository.versionTimeMap(video.videoId, audio.videoId)?.map(position) ?: position
             exoPlayer.seekTo(exoPlayer.currentMediaItemIndex, mapped.coerceAtLeast(0L))
         }
+    }
+
+    /**
+     * Proactively replaces an upcoming queued track with its audio or video
+     * counterpart so skipping or advancing to it starts already in the target
+     * mode without touching the currently playing row.
+     */
+    private fun replaceQueuedTrackVersion(
+        requestedIndex: Int,
+        expectedVideoId: String,
+        targetSong: Song,
+    ) {
+        if (crossfade?.isTransitioning() == true || versionSwapJob?.isActive == true) return
+        val exoPlayer = player ?: return
+        val currentIndex = exoPlayer.currentMediaItemIndex
+        val targetIndex = if (
+            requestedIndex in (currentIndex + 1) until exoPlayer.mediaItemCount &&
+            exoPlayer.getMediaItemAt(requestedIndex).mediaId == expectedVideoId
+        ) {
+            requestedIndex
+        } else {
+            ((currentIndex + 1).coerceAtLeast(0) until exoPlayer.mediaItemCount)
+                .firstOrNull { exoPlayer.getMediaItemAt(it).mediaId == expectedVideoId }
+                ?: return
+        }
+        val currentItem = exoPlayer.getMediaItemAt(targetIndex)
+        val sourceSong = currentItem.toSong()
+        if (sourceSong.videoId == targetSong.videoId && sourceSong.isVideo == targetSong.isVideo) return
+
+        val merged = targetSong.copy(
+            isVideo = targetSong.isVideo,
+            isVideoOrigin = targetSong.isVideoOrigin || (!targetSong.isVideo && sourceSong.isVideo),
+            thumbnailUrl = targetSong.thumbnailUrl ?: sourceSong.thumbnailUrl,
+            durationText = targetSong.durationText ?: sourceSong.durationText,
+            artistId = targetSong.artistId ?: sourceSong.artistId,
+            artists = targetSong.artists.ifEmpty { sourceSong.artists },
+            albumId = targetSong.albumId ?: sourceSong.albumId,
+            albumName = targetSong.albumName ?: sourceSong.albumName,
+            isExplicit = targetSong.isExplicit ?: sourceSong.isExplicit,
+            setVideoId = targetSong.setVideoId ?: sourceSong.setVideoId,
+            feedbackToken = targetSong.feedbackToken ?: sourceSong.feedbackToken,
+            queueTier = sourceSong.queueTier,
+            queueEntryId = sourceSong.queueEntryId,
+            radioName = sourceSong.radioName,
+            playbackSource = sourceSong.playbackSource,
+            playbackSourceType = sourceSong.playbackSourceType,
+            playbackSourceId = sourceSong.playbackSourceId,
+        )
+        val replacement = QueueShuffle.withQueueMetadata(
+            merged.toMediaItem(),
+            newCanonicalIndex = currentItem.canonicalIndex,
+            newContextCycleId = currentItem.contextCycleId,
+        )
+        VersionChoiceStore.record(sourceSong, merged)
+        if (merged.isVideo) {
+            MusicOnlyPlayback.keep(merged.videoId)
+        }
+        exoPlayer.replaceMediaItem(targetIndex, replacement)
+        if (exoPlayer.isPlaying) prefetchAround(exoPlayer)
     }
 
     /** The playback URI [checkSubstituteLength] last measured, so each opened item is measured once. */
@@ -11653,6 +11837,8 @@ class PlaybackService : MediaLibraryService() {
                 .add(commitRadioQueueCommand)
                 .add(upgradeQualityCommand)
                 .add(swapVersionCommand)
+                .add(replaceQueuedVersionCommand)
+                .add(warmVersionAlignmentCommand)
                 .add(queueDragCommand)
                 .add(queueMoveToUserCommand)
                 .add(queueReplayHistoryCommand)
@@ -11728,16 +11914,38 @@ class PlaybackService : MediaLibraryService() {
                 ACTION_UPGRADE_QUALITY -> upgradeQualityNow()
                 ACTION_SWAP_VERSION -> {
                     val bundle = args.getBundle(EXTRA_SWAP_MEDIA_ITEM)
-                    if (bundle != null) {
+                    val accepted = if (bundle != null) {
                         val targetSong = songFromBundle(bundle)
-                        // The listener's own choice outranks the video-to-track setting.
-                        if (targetSong.isVideo) {
-                            MusicOnlyPlayback.keep(targetSong.videoId)
-                        } else {
-                            session.player.currentMediaItem?.mediaId?.let(MusicOnlyPlayback::letGo)
+                        val previousMediaId = session.player.currentMediaItem?.mediaId
+                        smoothSwapCurrentTrackVersion(targetSong.toMediaItem()).also { ok ->
+                            if (ok) {
+                                // The listener's own choice outranks the video-to-track setting.
+                                if (targetSong.isVideo) {
+                                    MusicOnlyPlayback.keep(targetSong.videoId)
+                                } else {
+                                    previousMediaId?.let(MusicOnlyPlayback::letGo)
+                                }
+                            }
                         }
-                        smoothSwapCurrentTrackVersion(targetSong.toMediaItem())
+                    } else {
+                        false
                     }
+                    return Futures.immediateFuture(
+                        SessionResult(if (accepted) SessionResult.RESULT_SUCCESS else SessionError.ERROR_INVALID_STATE),
+                    )
+                }
+                ACTION_REPLACE_QUEUED_VERSION -> {
+                    val index = args.getInt(EXTRA_REPLACE_QUEUE_INDEX, -1)
+                    val expectedId = args.getString(EXTRA_REPLACE_EXPECTED_ID)
+                    val bundle = args.getBundle(EXTRA_SWAP_MEDIA_ITEM)
+                    if (bundle != null && !expectedId.isNullOrBlank()) {
+                        replaceQueuedTrackVersion(index, expectedId, songFromBundle(bundle))
+                    }
+                }
+                ACTION_WARM_VERSION_ALIGNMENT -> {
+                    val sourceId = args.getString(EXTRA_ALIGN_SOURCE_ID).orEmpty()
+                    val targetId = args.getString(EXTRA_ALIGN_TARGET_ID).orEmpty()
+                    warmVersionAlignmentInBackground(sourceId, targetId)
                 }
                 ACTION_QUEUE_DRAG -> {
                     if (args.getBoolean(EXTRA_QUEUE_DRAG_ACTIVE, false)) {
@@ -13708,6 +13916,19 @@ internal fun safeCurrentIndex(current: Int, count: Int): Int =
 
 /** Version swaps are local-only; a remote speaker would be left playing the old cut. */
 internal fun shouldDeferVersionSwap(remoteSpeakerActive: Boolean): Boolean = remoteSpeakerActive
+
+/**
+ * Verifies an in-flight version swap still targets the same active deck, index,
+ * and source track id so a newly clicked queue at index 0 can never be overwritten
+ * by a stale swap from the previous song.
+ */
+internal fun isVersionSwapStillValid(
+    playerMatches: Boolean,
+    currentIndex: Int,
+    expectedIndex: Int,
+    currentMediaId: String?,
+    expectedMediaId: String,
+): Boolean = playerMatches && currentIndex == expectedIndex && currentMediaId == expectedMediaId
 
 /** Releases old focus owners before starting the replacement player. */
 internal fun retireThenStart(oldActive: ExoPlayer, oldSpare: ExoPlayer, newActive: ExoPlayer, playWhenReady: Boolean) {

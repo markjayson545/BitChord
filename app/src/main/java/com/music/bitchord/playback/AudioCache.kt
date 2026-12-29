@@ -1743,6 +1743,39 @@ object AudioCache {
         directJob = null
     }
 
+    private var counterpartPrefetchJob: Job? = null
+    private var counterpartPrefetchId: String? = null
+
+    /**
+     * Warms [videoId]'s stream URL and opening [PRELOAD_BYTES] in isolation
+     * for Music <-> Video version switching, never touching [directJob] or
+     * [DirectSourceGate] (so a music video's id is never pinned to an addon
+     * audio stream and queue read-ahead is never interrupted).
+     */
+    fun warmCounterpartHead(videoId: String) {
+        if (videoId.isBlank() || !::cache.isInitialized) return
+        if (SourceRegistry.parseTrackKey(videoId) != null || videoId in Downloads.saved.value) return
+        if (counterpartPrefetchJob?.isActive == true && counterpartPrefetchId == videoId) return
+        counterpartPrefetchJob?.cancel()
+        counterpartPrefetchId = videoId
+        counterpartPrefetchJob = scope.launch(TrackLog.about(videoId)) {
+            try {
+                val url = runCatching { StreamResolver.resolve(videoId) }
+                    .onFailure {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                        TrackLog.d(TAG, "counterpart warm resolve failed for $videoId: ${it.message}", about = videoId)
+                    }
+                    .getOrNull()
+                    ?: return@launch
+                if (!com.music.bitchord.playback.StreamContainer.isManifest(url)) {
+                    fetch(videoId, 0, PRELOAD_BYTES)
+                }
+            } finally {
+                if (counterpartPrefetchId == videoId) counterpartPrefetchId = null
+            }
+        }
+    }
+
     /**
      * A queued track as read-ahead needs it.
      *
@@ -1764,6 +1797,9 @@ object AudioCache {
         pendingQueue = emptyList()
         job?.cancel()
         job = null
+        counterpartPrefetchJob?.cancel()
+        counterpartPrefetchJob = null
+        counterpartPrefetchId = null
     }
 
     /**

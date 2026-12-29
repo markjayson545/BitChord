@@ -43,7 +43,7 @@ import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.settings.AppSettings
-import com.music.bitchord.playback.playSongs
+import com.music.bitchord.ui.tv.player.playTvSongs
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.tv.components.TvActivityIndicator
 import com.music.bitchord.ui.tv.components.TvButton
@@ -119,7 +119,7 @@ fun TvSearchScreen(
     TvChromeScrollEffect(listState)
 
     val playSong: (Song) -> Unit = { song ->
-        viewModel.viewModelScope.launch { mediaController?.playSongs(listOf(song), 0) }
+        viewModel.viewModelScope.launch { mediaController?.playTvSongs(listOf(song), 0) }
         onNavigateToNowPlaying()
     }
     // Whatever is played or opened from here is remembered, as the phone does,

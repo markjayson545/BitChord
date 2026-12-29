@@ -285,7 +285,11 @@ fun TvSettingsScreen(
                         blurb = "Hides music videos across the app and Guest Web, and plays official audio tracks instead for accurate lyrics."
                     },
                     onClick = {
-                        AppSettings.setPreferMusicOnly(!preferMusicOnly)
+                        val next = !preferMusicOnly
+                        AppSettings.setPreferMusicOnly(next)
+                        if (next) {
+                            TvSettings.setTvVersionMode(com.music.bitchord.data.settings.TvVersionMode.AUTO)
+                        }
                         com.music.bitchord.ui.tv.guest.TvGuestBridge.pushSettingsUpdate()
                     },
                 )

@@ -51,7 +51,7 @@ import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.model.withoutVideos
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.PlayerState
-import com.music.bitchord.playback.playSongs
+import com.music.bitchord.ui.tv.player.playTvSongs
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.tv.LocalTvPerformance
 import com.music.bitchord.ui.tv.components.ProvideTvComfortScrolling
@@ -104,7 +104,7 @@ fun TvDetailScreen(
     LaunchedEffect(browseId) { if (page == null) reopen() }
 
     val play: (List<Song>, Int) -> Unit = { songs, index ->
-        viewModel.viewModelScope.launch { mediaController?.playSongs(songs, index) }
+        viewModel.viewModelScope.launch { mediaController?.playTvSongs(songs, index) }
         onNavigateToNowPlaying()
     }
     val shuffle: (List<Song>) -> Unit = { songs -> if (songs.isNotEmpty()) play(songs.shuffled(), 0) }

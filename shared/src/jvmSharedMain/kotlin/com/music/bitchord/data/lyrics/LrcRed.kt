@@ -46,21 +46,40 @@ object LrcRed {
     /**
      * [get] is how the document is fetched; [LyricsRepository] passes one that
      * shares the download with [BiniLyrics], which wants the very same file.
+     *
+     * When [prioritizeSyllableSync] is on and `/s/{ISRC}.ttml` only carries
+     * line-synced timing, it is held as a fallback while [search] checks
+     * whether a sibling release carries word-by-word timing.
      */
     suspend fun lyrics(
         query: LyricsQuery,
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
+        prioritizeSyllableSync: Boolean = false,
+        searchGet: suspend (String) -> String? = { lyricsGet(it) },
     ): List<LyricLine>? = withContext(Dispatchers.IO) {
+        var fallback: List<LyricLine>? = null
         val known = isrc?.let(::documentUrl)
-        if (known != null) document(known, durationMs = 0L, get)?.let { return@withContext it }
+        if (known != null) {
+            document(known, durationMs = 0L, get)?.let { lines ->
+                if (!prioritizeSyllableSync || lines.hasWordSyncedLyrics()) {
+                    return@withContext lines
+                }
+                fallback = lines
+            }
+        }
 
-        // A known recording lrc.red doesn't have — a local file's tag naming a
-        // release it never indexed — still gets a search: the same song is
-        // often catalogued under a sibling release's code.
-        val hit = search(query) ?: return@withContext null
-        val found = hit.isrc?.let(::documentUrl)?.takeIf { it != known } ?: return@withContext null
-        document(found, durationMs = query.durationMs, get)
+        // A known recording lrc.red doesn't have (or only has line-synced when
+        // word sync is preferred) still gets a search: the same song is often
+        // catalogued under a sibling release's code.
+        val hit = search(query, searchGet) ?: return@withContext fallback
+        val found = hit.isrc?.let(::documentUrl)?.takeIf { it != known } ?: return@withContext fallback
+        val searched = document(found, durationMs = query.durationMs, get)
+        when {
+            searched == null -> fallback
+            !prioritizeSyllableSync || searched.hasWordSyncedLyrics() -> searched
+            else -> fallback ?: searched
+        }
     }
 
     suspend fun lyrics(
@@ -69,7 +88,13 @@ object LrcRed {
         durationMs: Long,
         isrc: String? = null,
         get: suspend (String) -> String? = { lyricsGet(it) },
-    ): List<LyricLine>? = lyrics(LyricsQuery.from(title, artist, durationMs = durationMs), isrc, get)
+        prioritizeSyllableSync: Boolean = false,
+    ): List<LyricLine>? = lyrics(
+        LyricsQuery.from(title, artist, durationMs = durationMs),
+        isrc,
+        get,
+        prioritizeSyllableSync,
+    )
 
     private suspend fun document(
         url: String,
@@ -83,7 +108,10 @@ object LrcRed {
         return parsed.lines
     }
 
-    private fun search(query: LyricsQuery): Hit? {
+    private suspend fun search(
+        query: LyricsQuery,
+        get: suspend (String) -> String?,
+    ): Hit? {
         val queries = buildList {
             add("${query.strippedTitle} ${query.fullArtist}".trim())
             if (query.uploadCleanedTitle != query.strippedTitle) {
@@ -95,7 +123,7 @@ object LrcRed {
             val url = "${BASE}search.json".toHttpUrl().newBuilder()
                 .addQueryParameter("q", q)
                 .build()
-            val body = lyricsGet(url.toString()) ?: continue
+            val body = get(url.toString()) ?: continue
             val hits = runCatching { lyricsJson.decodeFromString<Response>(body) }.getOrNull()?.hits
                 ?: continue
             best(hits, query.rawTitle, query.searchArtist, query.durationMs, query.album)?.let { return it }

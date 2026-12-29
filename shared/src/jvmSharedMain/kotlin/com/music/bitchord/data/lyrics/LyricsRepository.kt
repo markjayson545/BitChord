@@ -190,7 +190,7 @@ object LyricsRepository {
         val explicitIsrc = isrc?.takeIf { it.isNotBlank() }
         val known = explicitIsrc ?: if (!isManualSingle && durationMs > 0L) isrcs[videoId] else null
         val hit = if (known == null && !isVideo && durationMs > 0L) {
-            identify(videoId, query, sequence)
+            identify(videoId, query, sequence, prioritizeSyllableSync)
         } else {
             null
         }
@@ -210,6 +210,7 @@ object LyricsRepository {
                         query,
                         recording,
                         isVideo,
+                        prioritizeSyllableSync,
                         hit,
                         documents::get,
                     )?.let { result(source, it) }
@@ -236,31 +237,66 @@ object LyricsRepository {
     }
 
     /**
-     * The first word-synced result in [racing] order; failing that, the first
-     * line-synced one; failing that, the first plain one. Without
+     * The first genuinely word-synced result in [racing] order; failing that,
+     * the first line-synced one; failing that, the first plain one. Without
      * [prioritizeSyllableSync], the first timed result wins outright.
+     *
+     * When [prioritizeSyllableSync] is on, word-capable sources are awaited
+     * first so a slow line-only provider ordered ahead of them never stalls a
+     * word-synced hit, while still preserving the caller's original priority
+     * order if everything falls back to line-synced or plain lyrics.
      *
      * Plain and line-synced are kept apart: a plain result that happened to
      * arrive first must not shadow a line-synced one further down the order.
      */
-    internal suspend fun pick(
+    suspend fun pick(
         racing: List<Pair<LyricsSource, suspend () -> Result?>>,
         prioritizeSyllableSync: Boolean,
     ): Result? {
-        var lineSynced: Result? = null
-        var plain: Result? = null
-        for ((source, await) in racing) {
-            // If we already found a line-synced or better result, skip Genius completely
-            if ((lineSynced ?: plain) != null && source == LyricsSource.GENIUS) continue
+        if (!prioritizeSyllableSync) {
+            var plain: Result? = null
+            for ((source, await) in racing) {
+                if (plain != null && source == LyricsSource.GENIUS) continue
+                val found = runCatching { await() }.getOrNull() ?: continue
+                if (found.lines.hasWordSyncedLyrics()) return found
+                if (found.lines.any { it.timeMs > 0 }) return found
+                if (plain == null) plain = found
+            }
+            return plain
+        }
 
-            val found = runCatching { await() }.getOrNull() ?: continue
-            if (found.lines.any { it.isWordSynced }) return found
+        val indexed = racing.mapIndexed { index, pair -> IndexedValue(index, pair) }
+        val (wordCapable, lineOnly) = indexed.partition { it.value.first.wordSynced }
+
+        var lineSyncedIdx = Int.MAX_VALUE
+        var lineSynced: Result? = null
+        var plainIdx = Int.MAX_VALUE
+        var plain: Result? = null
+
+        suspend fun evaluate(entry: IndexedValue<Pair<LyricsSource, suspend () -> Result?>>): Result? {
+            val (source, await) = entry.value
+            // If we already found a line-synced or better result, skip Genius completely
+            if ((lineSynced ?: plain) != null && source == LyricsSource.GENIUS) return null
+
+            val found = runCatching { await() }.getOrNull() ?: return null
+            if (found.lines.hasWordSyncedLyrics()) return found
             if (found.lines.any { it.timeMs > 0 }) {
-                if (!prioritizeSyllableSync) return found
-                if (lineSynced == null) lineSynced = found
-            } else if (plain == null) {
+                if (entry.index < lineSyncedIdx) {
+                    lineSyncedIdx = entry.index
+                    lineSynced = found
+                }
+            } else if (entry.index < plainIdx) {
+                plainIdx = entry.index
                 plain = found
             }
+            return null
+        }
+
+        for (entry in wordCapable) {
+            evaluate(entry)?.let { return it }
+        }
+        for (entry in lineOnly) {
+            evaluate(entry)?.let { return it }
         }
         return lineSynced ?: plain
     }
@@ -271,21 +307,31 @@ object LyricsRepository {
         query: LyricsQuery,
         isrc: String?,
         isVideo: Boolean,
+        prioritizeSyllableSync: Boolean,
         /** What [identify] already found, where it ran; saves a second search. */
         hit: BiniLyrics.Hit?,
         /** Fetches a document once per lookup, however many sources want it. */
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
         val found = when (source) {
-            LyricsSource.LRC_RED -> LrcRed.lyrics(query, isrc, get)
-            LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(query)
-            LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(query)
-            LyricsSource.LYRICS_PLUS -> LyricsPlus.lyrics(query, isrc)
-            LyricsSource.BINI_LYRICS ->
-                (hit?.let { BiniLyrics.lyricsFor(it, query.durationMs, get) }
-                    ?: BiniLyrics.lyrics(query, isrc, get))
-                    ?.also { if (query.durationMs > 0L) remember(videoId, it.isrc) }
-                    ?.lines
+            LyricsSource.LRC_RED -> LrcRed.lyrics(query, isrc, get, prioritizeSyllableSync)
+            LyricsSource.BETTER_LYRICS -> BetterLyrics.lyrics(query, prioritizeSyllableSync)
+            LyricsSource.BETTER_LYRICS_PORTATO -> BetterLyrics.portato(query, prioritizeSyllableSync)
+            LyricsSource.LYRICS_PLUS -> LyricsPlus.lyrics(query, isrc, prioritizeSyllableSync)
+            LyricsSource.BINI_LYRICS -> {
+                val fromHit = hit?.let { BiniLyrics.lyricsFor(it, query.durationMs, get) }
+                val chosen = if (fromHit != null && (!prioritizeSyllableSync || fromHit.lines.hasWordSyncedLyrics())) {
+                    fromHit
+                } else {
+                    val fresh = BiniLyrics.lyrics(query, isrc, get, prioritizeSyllableSync)
+                    when {
+                        fresh == null -> fromHit
+                        !prioritizeSyllableSync || fresh.lines.hasWordSyncedLyrics() -> fresh
+                        else -> fromHit ?: fresh
+                    }
+                }
+                chosen?.also { if (query.durationMs > 0L) remember(videoId, it.isrc) }?.lines
+            }
             LyricsSource.UNISON -> Unison.lyrics(query, videoId)
             LyricsSource.SIMP_MUSIC -> SimpMusicLyrics.lyrics(videoId, query.durationMs)
             LyricsSource.YOUTUBE_TRANSCRIPT -> YouTubeTranscriptLyrics.lyrics(videoId)
@@ -335,10 +381,11 @@ object LyricsRepository {
         videoId: String,
         query: LyricsQuery,
         sequence: List<LyricsSource>,
+        prioritizeSyllableSync: Boolean,
     ): BiniLyrics.Hit? {
         if (LyricsSource.BINI_LYRICS !in sequence || query.durationMs <= 0L) return null
         val hit = withTimeoutOrNull(IDENTIFY_TIMEOUT_MS) {
-            runCatching { BiniLyrics.identify(query) }.getOrNull()
+            runCatching { BiniLyrics.identify(query, prioritizeSyllableSync = prioritizeSyllableSync) }.getOrNull()
         }
         if (hit == null) return null
         remember(videoId, hit.isrc)

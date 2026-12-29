@@ -1,5 +1,6 @@
 package com.music.bitchord.data.innertube
 
+import com.music.bitchord.data.model.MusicVideoType
 import com.music.bitchord.data.model.VersionTimeMap
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
@@ -50,6 +51,7 @@ class VersionPairTest {
 
         assertEquals("atv1", pair.song.videoId)
         assertFalse(pair.song.isVideo)
+        assertEquals(MusicVideoType.ATV, pair.song.musicVideoType)
         assertEquals(30_000L, pair.timeMap!!.map(42_000L))
     }
 
@@ -79,7 +81,46 @@ class VersionPairTest {
 
         assertEquals("omv1", pair.song.videoId)
         assertTrue(pair.song.isVideo)
+        assertEquals(MusicVideoType.OMV, pair.song.musicVideoType)
         assertEquals(42_000L, pair.timeMap!!.map(30_000L))
+    }
+
+    @Test
+    fun wantAudio_rejectsOmvAndUgcCounterparts() {
+        val ugc = panel("ugc1", "Song (Lyrics)", "MUSIC_VIDEO_TYPE_UGC", "7clouds • 5M views")
+        assertNull(InnertubeParser.parseVersionPair(wrapper(video, ugc), "omv1", wantAudio = true))
+        val omv2 = panel("omv2", "Song (Live)", "MUSIC_VIDEO_TYPE_OMV", "Artist • 1M views")
+        assertNull(InnertubeParser.parseVersionPair(wrapper(video, omv2), "omv1", wantAudio = true))
+    }
+
+    @Test
+    fun wantVideo_prefersOmvOverUgcCounterpart() {
+        val ugc = panel("ugc1", "Song (Lyrics)", "MUSIC_VIDEO_TYPE_UGC", "7clouds • 5M views")
+        val omv = panel("omv1", "Song (Official Video)", "MUSIC_VIDEO_TYPE_OMV", "Artist • 10M views")
+        val multi = Json.parseToJsonElement(
+            """
+            { "contents": [ { "playlistPanelVideoWrapperRenderer": {
+                "primaryRenderer": $audio,
+                "counterpart": [
+                    { "counterpartRenderer": $ugc },
+                    { "counterpartRenderer": $omv }
+                ]
+            } } ] }""",
+        )
+        val pair = InnertubeParser.parseVersionPair(multi, "atv1", wantAudio = false)!!
+        assertEquals("omv1", pair.song.videoId)
+        assertEquals(MusicVideoType.OMV, pair.song.musicVideoType)
+        assertTrue(pair.song.isVideo)
+    }
+
+    @Test
+    fun nonEnglishByline_stillDetectsVideoFromMusicVideoType() {
+        val frenchVideo = panel("omvFr", "Chanson (Clip Officiel)", "MUSIC_VIDEO_TYPE_OMV", "Artiste • 10M vues")
+        val frenchAudio = panel("atvFr", "Chanson", "MUSIC_VIDEO_TYPE_ATV", "Artiste • Album • 2024")
+        val pair = InnertubeParser.parseVersionPair(wrapper(frenchAudio, frenchVideo), "atvFr", wantAudio = false)!!
+        assertEquals("omvFr", pair.song.videoId)
+        assertTrue(pair.song.isVideo)
+        assertEquals(MusicVideoType.OMV, pair.song.musicVideoType)
     }
 
     @Test

@@ -25,7 +25,9 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import com.music.bitchord.data.model.ArtistRef
+import com.music.bitchord.data.model.MusicVideoType
 import com.music.bitchord.data.model.NOTIFICATION_ART_PX
 import com.music.bitchord.data.model.PlaybackSourceType
 import com.music.bitchord.data.model.QueueEntryIdentity
@@ -226,11 +228,46 @@ fun MediaController.revertToOriginal() {
 
 /**
  * Asks the service to smoothly transition the playing track to another version/rendition.
+ * Returns the session result future so callers (e.g. TV switcher) can clear switching UI
+ * immediately when a swap is deferred or rejected, while non-suspend callers can ignore it.
  */
-fun MediaController.swapToVersion(targetSong: Song) {
+fun MediaController.swapToVersion(targetSong: Song): ListenableFuture<SessionResult> =
     sendCustomCommand(
         SessionCommand(ACTION_SWAP_VERSION, Bundle.EMPTY),
         bundleOf(EXTRA_SWAP_MEDIA_ITEM to targetSong.toSongBundle()),
+    )
+
+/**
+ * Asks the service to pre-compute and persist waveform alignment between [sourceId]
+ * and [targetId] in the background without blocking playback or swaps.
+ */
+fun MediaController.warmVersionAlignment(sourceId: String, targetId: String) {
+    if (sourceId.isBlank() || targetId.isBlank() || sourceId == targetId) return
+    sendCustomCommand(
+        SessionCommand(ACTION_WARM_VERSION_ALIGNMENT, Bundle.EMPTY),
+        bundleOf(
+            EXTRA_ALIGN_SOURCE_ID to sourceId,
+            EXTRA_ALIGN_TARGET_ID to targetId,
+        ),
+    )
+}
+
+/**
+ * Asks the service to replace an upcoming queued item with its audio/video
+ * counterpart before playback reaches it, without interrupting the playing item.
+ */
+fun MediaController.replaceQueuedVersion(
+    index: Int,
+    expectedVideoId: String,
+    targetSong: Song,
+) {
+    sendCustomCommand(
+        SessionCommand(ACTION_REPLACE_QUEUED_VERSION, Bundle.EMPTY),
+        bundleOf(
+            EXTRA_REPLACE_QUEUE_INDEX to index,
+            EXTRA_REPLACE_EXPECTED_ID to expectedVideoId,
+            EXTRA_SWAP_MEDIA_ITEM to targetSong.toSongBundle(),
+        ),
     )
 }
 
@@ -631,6 +668,8 @@ fun MediaItem.toSong() = Song(
     isExplicit = mediaMetadata.extras?.takeIf { it.containsKey(EXTRA_EXPLICIT) }
         ?.getBoolean(EXTRA_EXPLICIT),
     isVideo = mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true,
+    musicVideoType = mediaMetadata.extras?.getString(EXTRA_MUSIC_VIDEO_TYPE)
+        ?.let { runCatching { MusicVideoType.valueOf(it) }.getOrNull() },
     isVideoOrigin = mediaMetadata.extras?.getBoolean(EXTRA_VIDEO_ORIGIN) == true ||
         mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true,
     isPodcast = mediaMetadata.extras?.getBoolean(EXTRA_IS_PODCAST) == true,
@@ -752,6 +791,7 @@ internal const val EXTRA_EXPLICIT = "bitchord.explicit"
 private const val EXTRA_SOURCE_QUALITY = "bitchord.sourceQuality"
 private const val EXTRA_SOURCE_HI_RES = "bitchord.sourceHiRes"
 private const val EXTRA_IS_VIDEO = "bitchord.isVideo"
+private const val EXTRA_MUSIC_VIDEO_TYPE = "bitchord.musicVideoType"
 private const val EXTRA_VIDEO_ORIGIN = "bitchord.isVideoOrigin"
 private const val EXTRA_IS_PODCAST = "bitchord.isPodcast"
 
@@ -932,7 +972,7 @@ fun Song.toMediaItem(): MediaItem {
                 if (queueTier != QueueTier.CONTEXT || queueEntryId != null || fromAutoplay ||
                     offlineUri != null || durationText != null ||
                     artistId != null || albumId != null || setVideoId != null ||
-                    isExplicit != null || isVideo || isVideoOrigin || isPodcast || radioName != null ||
+                    isExplicit != null || isVideo || musicVideoType != null || isVideoOrigin || isPodcast || radioName != null ||
                     sourceQuality != null ||
                     playbackSource != null || playbackSourceType != null || playbackSourceId != null
                 ) {
@@ -953,6 +993,7 @@ fun Song.toMediaItem(): MediaItem {
                             EXTRA_SET_VIDEO_ID to setVideoId,
                             EXTRA_EXPLICIT to isExplicit,
                             EXTRA_IS_VIDEO to isVideo,
+                            EXTRA_MUSIC_VIDEO_TYPE to musicVideoType?.name,
                             EXTRA_VIDEO_ORIGIN to isVideoOrigin,
                             EXTRA_IS_PODCAST to isPodcast,
                             EXTRA_SOURCE_QUALITY to sourceQuality,

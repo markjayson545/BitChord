@@ -29,6 +29,18 @@ data class ArtistRef(
     val browseId: String? = null,
 )
 
+/** YouTube Music's own classification of a playable track row. */
+enum class MusicVideoType {
+    /** Official catalogue audio track (`MUSIC_VIDEO_TYPE_ATV`). */
+    ATV,
+
+    /** Official music video (`MUSIC_VIDEO_TYPE_OMV`). */
+    OMV,
+
+    /** User-generated / 3rd-party upload (`MUSIC_VIDEO_TYPE_UGC`). */
+    UGC,
+}
+
 /** A playable YouTube Music track. */
 data class Song(
     val videoId: String,
@@ -56,6 +68,8 @@ data class Song(
     val albumName: String? = null,
     /** A music-video upload rather than the catalogue track. */
     val isVideo: Boolean = false,
+    /** YouTube Music's exact row classification (`ATV` / `OMV` / `UGC`), when reported. */
+    val musicVideoType: MusicVideoType? = null,
     /**
      * True for a video upload and for its manually selected catalogue match.
      * The latter remains video-origin so playback policies such as AutoMix do
@@ -196,6 +210,7 @@ data class Song(
         albumId = albumId,
         albumName = albumName,
         isVideo = isVideo,
+        musicVideoType = null,
         isVideoOrigin = isVideoOrigin,
         setVideoId = setVideoId,
         queueTier = if (fromAutoplay) QueueTier.AUTOPLAY else QueueTier.CONTEXT,

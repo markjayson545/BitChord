@@ -15,6 +15,7 @@ import com.music.bitchord.data.model.LibraryState
 import com.music.bitchord.data.model.LikeStatus
 import com.music.bitchord.data.model.MoodGenre
 import com.music.bitchord.data.model.MoodGenreSection
+import com.music.bitchord.data.model.MusicVideoType
 import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.shelfLayoutFor
@@ -787,10 +788,11 @@ object InnertubeParser {
 
         val thumbnails = renderer.o("thumbnail").o("musicThumbnailRenderer")
             .o("thumbnail").a("thumbnails")
+        val rawVideoType = renderer.musicVideoType()
         val videoType = if (renderer.isPodcastEpisode() && !episode) {
             true
         } else {
-            renderer.musicVideoType().asVideoOrNull()
+            rawVideoType.asVideoOrNull()
         }
 
         return Song(
@@ -824,6 +826,7 @@ object InnertubeParser {
             // episode, whose art is a widescreen still too: it is listened to,
             // and a "video" is dropped from the All tab's results.
             isVideo = !episode && (rowType == "video" || (videoType ?: thumbnails.isNotSquare())),
+            musicVideoType = if (episode) null else rawVideoType.toMusicVideoTypeOrNull(),
             isPodcast = episode,
             isExplicit = renderer.hasExplicitBadge(),
             // Extract the "Remove from history" feedback token from the row's menu, if present.
@@ -932,8 +935,8 @@ object InnertubeParser {
         }
         val thumbnails = renderer.o("thumbnail").o("musicThumbnailRenderer")
             .o("thumbnail").a("thumbnails")
-        val videoType = renderer.o("onTap").o("watchEndpoint")
-            .watchMusicVideoType().asVideoOrNull()
+        val rawVideoType = renderer.o("onTap").o("watchEndpoint").watchMusicVideoType()
+        val videoType = rawVideoType.asVideoOrNull()
 
         return Song(
             videoId = videoId,
@@ -949,6 +952,7 @@ object InnertubeParser {
             albumId = credits.albumId,
             albumName = credits.albumName,
             isVideo = rowType == "video" || (videoType ?: thumbnails.isNotSquare()),
+            musicVideoType = rawVideoType.toMusicVideoTypeOrNull(),
             isExplicit = renderer["subtitleBadges"].hasExplicitBadge(),
         )
     }
@@ -1375,6 +1379,13 @@ object InnertubeParser {
         else -> null
     }
 
+    private fun String?.toMusicVideoTypeOrNull(): MusicVideoType? = when (this) {
+        MUSIC_VIDEO_TYPE_ATV -> MusicVideoType.ATV
+        MUSIC_VIDEO_TYPE_OMV -> MusicVideoType.OMV
+        MUSIC_VIDEO_TYPE_UGC -> MusicVideoType.UGC
+        else -> null
+    }
+
     private const val MUSIC_VIDEO_TYPE_ATV = "MUSIC_VIDEO_TYPE_ATV"
     private const val MUSIC_VIDEO_TYPE_OMV = "MUSIC_VIDEO_TYPE_OMV"
     private const val MUSIC_VIDEO_TYPE_UGC = "MUSIC_VIDEO_TYPE_UGC"
@@ -1431,6 +1442,7 @@ object InnertubeParser {
         // Those same runs link out to the artist and album pages, which is
         // how a track started from the queue knows where it came from.
         val credits = creditsOf(bylineRuns)
+        val rawVideoType = renderer.musicVideoType()
         return Song(
             videoId = videoId,
             title = title,
@@ -1441,10 +1453,12 @@ object InnertubeParser {
             artists = completeArtistCredits(artist.orEmpty(), credits.artists),
             albumId = credits.albumId,
             albumName = credits.albumName,
-            // A catalogue track is credited "Artist • Album • Year"; the
-            // matching music video is "Artist • 417M views • 2.4M likes".
-            isVideo = byline.any { it.contains("views", ignoreCase = true) },
-            isPodcast = renderer.musicVideoType() == MUSIC_VIDEO_TYPE_PODCAST_EPISODE,
+            // Prefer YouTube's explicit musicVideoType over the English "views"
+            // heuristic so non-English locales classify audio vs video accurately.
+            isVideo = rawVideoType.asVideoOrNull()
+                ?: byline.any { it.contains("views", ignoreCase = true) },
+            musicVideoType = rawVideoType.toMusicVideoTypeOrNull(),
+            isPodcast = rawVideoType == MUSIC_VIDEO_TYPE_PODCAST_EPISODE,
             isExplicit = renderer.hasExplicitBadge(),
         )
     }
@@ -1464,9 +1478,36 @@ object InnertubeParser {
      * way, in which case the time map is read backwards.
      */
     fun parseVersionPair(root: JsonElement, videoId: String, wantAudio: Boolean): VersionPair? {
-        // A row whose type YouTube left out is still the other half of a pair;
-        // only a row that says it is the wrong kind is turned away.
-        fun JsonObject.fits(): Boolean = musicVideoType()?.let { (it == MUSIC_VIDEO_TYPE_ATV) == wantAudio } ?: true
+        fun JsonObject.toVerifiedCandidate(): Song? {
+            val rawType = musicVideoType()
+            if (rawType == MUSIC_VIDEO_TYPE_PODCAST_EPISODE) return null
+            val song = panelSong(this) ?: return null
+            return if (wantAudio) {
+                when (rawType) {
+                    MUSIC_VIDEO_TYPE_ATV -> song.copy(isVideo = false, musicVideoType = MusicVideoType.ATV)
+                    // When type is omitted, accept only a catalogue-shaped audio row
+                    // (not tagged as video and carrying album or artist browse identity).
+                    null -> if (!song.isVideo && (song.albumId != null || song.artistId != null)) {
+                        song.copy(isVideo = false, musicVideoType = MusicVideoType.ATV)
+                    } else {
+                        null
+                    }
+                    else -> null
+                }
+            } else {
+                when (rawType) {
+                    MUSIC_VIDEO_TYPE_ATV -> null
+                    else -> song.copy(isVideo = true, musicVideoType = rawType.toMusicVideoTypeOrNull())
+                }
+            }
+        }
+
+        fun counterpartRank(renderer: JsonObject): Int = when (renderer.musicVideoType()) {
+            MUSIC_VIDEO_TYPE_OMV -> 3
+            null -> 2
+            MUSIC_VIDEO_TYPE_UGC -> 1
+            else -> 0
+        }
 
         collectRenderers(root, "playlistPanelVideoWrapperRenderer").forEach { wrapper ->
             val primary = wrapper.o("primaryRenderer").o("playlistPanelVideoRenderer") ?: return@forEach
@@ -1474,14 +1515,17 @@ object InnertubeParser {
             fun JsonObject.renderer(): JsonObject? = o("counterpartRenderer").o("playlistPanelVideoRenderer")
 
             if (primary.s("videoId") == videoId) {
-                val match = counterparts.firstOrNull { it.renderer()?.fits() == true } ?: return@forEach
-                val song = panelSong(match.renderer() ?: return@forEach) ?: return@forEach
-                return VersionPair(song.copy(isVideo = !wantAudio), timeMapOf(match))
+                val eligible = counterparts.mapNotNull { cp ->
+                    val renderer = cp.renderer() ?: return@mapNotNull null
+                    val song = renderer.toVerifiedCandidate() ?: return@mapNotNull null
+                    Triple(cp, song, if (wantAudio) 1 else counterpartRank(renderer))
+                }
+                val best = eligible.maxByOrNull { it.third } ?: return@forEach
+                return VersionPair(best.second, timeMapOf(best.first))
             }
             val asCounterpart = counterparts.firstOrNull { it.renderer().s("videoId") == videoId } ?: return@forEach
-            if (!primary.fits()) return@forEach
-            val song = panelSong(primary) ?: return@forEach
-            return VersionPair(song.copy(isVideo = !wantAudio), timeMapOf(asCounterpart)?.inverted())
+            val song = primary.toVerifiedCandidate() ?: return@forEach
+            return VersionPair(song, timeMapOf(asCounterpart)?.inverted())
         }
         return null
     }

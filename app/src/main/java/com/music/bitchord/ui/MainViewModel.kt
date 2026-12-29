@@ -26,6 +26,8 @@ import android.util.Log
 import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.util.Collections
+import java.util.LinkedHashMap
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlin.coroutines.cancellation.CancellationException
@@ -39,6 +41,7 @@ import com.music.bitchord.data.lyrics.EmbeddedLyrics
 import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.data.lyrics.LyricsSource
+import com.music.bitchord.data.lyrics.hasWordSyncedLyrics
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.ui.navigation.AppNavigator
 import com.music.bitchord.data.innertube.Innertube
@@ -392,6 +395,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Completed hits are retained for the playing track so choosing one is instant. */
     private val lyricsProviderResults = ConcurrentHashMap<LyricsSource, LyricsRepository.Result>()
 
+    /**
+     * Bounded per-key LRU cache so replaying a song restores its resolved lyrics
+     * immediately without risking a transient timeout downgrading a word-synced hit.
+     */
+    private val lyricsCache = LyricsResultCache(maxEntries = 50)
+
     private data class LyricsRequest(
         val videoId: String,
         val title: String,
@@ -437,9 +446,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             emptySet()
         }
+        val order = AppSettings.lyricsSourceOrder.value
+        val prioritizeWordSync = AppSettings.prioritizeSyllableSync.value
         val key = lyricsLookupKey(
-            videoId, sources, AppSettings.lyricsSourceOrder.value,
-            AppSettings.prioritizeSyllableSync.value, isVideo,
+            videoId, sources, order, prioritizeWordSync, isVideo,
         )
         if (lyricsFor == key) return
         // The duration lands a beat after the track, and a database match needs
@@ -458,19 +468,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         manualLyricsJobs.values.forEach(Job::cancel)
         manualLyricsJobs.clear()
         lyricsProviderResults.clear()
-        _lyricsProviderStates.value =
-            LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
-        _lyrics.value = null
-        _lyricsSource.value = null
         lyricsJob?.cancel()
         if (sources.isEmpty()) {
             // Switched off, or every source unticked. Nothing to look up, and
             // nothing to say about it — the player drops the lyric strip
             // rather than reporting a track with no lyrics.
+            _lyricsProviderStates.value =
+                LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+            _lyrics.value = null
+            _lyricsSource.value = null
             _lyricsChecked.value = true
             return
         }
-        _lyricsChecked.value = false
+
+        val cached = lyricsCache[key]
+        if (cached != null && shouldUseCachedLyricsFastPath(cached, prioritizeWordSync)) {
+            lyricsProviderResults[cached.source] = cached
+            _lyricsProviderStates.value = LyricsSource.entries.associateWith { source ->
+                if (source == cached.source) LyricsProviderState.FOUND else LyricsProviderState.NOT_FETCHED
+            }
+            _lyrics.value = cached.lines
+            _lyricsSource.value = cached.source
+            _lyricsChecked.value = true
+            return
+        }
+
+        if (cached != null) {
+            // Cached line-synced fallback while Prefer Word-Synced is ON: display
+            // immediately without clearing, and attempt a background upgrade.
+            lyricsProviderResults[cached.source] = cached
+            _lyricsProviderStates.value = LyricsSource.entries.associateWith { source ->
+                if (source == cached.source) LyricsProviderState.FOUND else LyricsProviderState.NOT_FETCHED
+            }
+            _lyrics.value = cached.lines
+            _lyricsSource.value = cached.source
+            _lyricsChecked.value = true
+        } else {
+            _lyricsProviderStates.value =
+                LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+            _lyrics.value = null
+            _lyricsSource.value = null
+            _lyricsChecked.value = false
+        }
+
         lyricsJob = viewModelScope.launch {
             // The file first, and without the duration gate below: a length is
             // only needed to *match* a track against a stranger's database, and
@@ -480,17 +520,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // until a source answers with timing. Most taggers store lyrics
             // untimed (an MP3's USLT nearly always is), and ending the lookup
             // on them would cost every such file the synced lyrics it got
-            // before the file's own words were read at all.
-            var embeddedPlain: List<LyricLine>? = null
-            if (localUri != null) {
+            // before the file's own words were read at all. Likewise, when
+            // word-by-word sync is preferred, line-only embedded lyrics are
+            // shown immediately for offline playback while we still check if a
+            // network source can upgrade them to word-synced.
+            var embeddedFallback: List<LyricLine>? = null
+            if (localUri != null && cached == null) {
                 EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
                     _lyrics.value = embedded
                     // No source to name: what the file records is the lyrics,
                     // not which of the eight services they came from months ago.
                     _lyricsSource.value = null
                     _lyricsChecked.value = true
-                    if (EmbeddedLyrics.isSynced(embedded)) return@launch
-                    embeddedPlain = embedded
+                    if (isEmbeddedLyricsSufficient(embedded, prioritizeWordSync)) return@launch
+                    embeddedFallback = embedded
                 }
             }
             if (durationMs <= 0L && !isVideo) {
@@ -500,7 +543,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             val found = LyricsRepository.lyrics(
                 videoId, title, artist, durationMs, album, sources,
-                AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+                order, prioritizeWordSync,
                 isVideo = isVideo,
                 onSourceStarted = { source -> providerStarted(generation, source) },
                 onSourceResult = { source, result ->
@@ -508,18 +551,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 onSourceCancelled = { source -> providerCancelled(generation, source) },
             )
-            val picked = selectedLyricsSource?.let(lyricsProviderResults::get)
-            // The file's own words beat a stranger's untimed copy; only timing,
-            // or a provider the listener picked by hand, displaces them.
-            val selected = picked
-                ?: found?.takeIf { embeddedPlain == null || EmbeddedLyrics.isSynced(it.lines) }
-            if (selected == null && embeddedPlain != null) {
-                _lyrics.value = embeddedPlain
-                _lyricsSource.value = null
-            } else {
-                _lyrics.value = selected?.lines
-                _lyricsSource.value = selected?.source
-            }
+            val manualSelection = selectedLyricsSource
+            val picked = manualSelection?.let(lyricsProviderResults::get)
+            val outcome = resolveLyricsLookupOutcome(
+                picked = picked,
+                found = found,
+                cachedFallback = cached,
+                embeddedFallback = embeddedFallback,
+            )
+            lyricsCache.putIfAllowed(
+                key = key,
+                result = found,
+                durationMs = durationMs,
+                isVideo = isVideo,
+                manualPick = manualSelection != null,
+            )
+            _lyrics.value = outcome.lines
+            _lyricsSource.value = outcome.source
             _lyricsChecked.value = true
         }
     }
@@ -4387,6 +4435,122 @@ internal fun lyricsLookupKey(
     listOf(videoId, sources, order, prioritizeSyllableSync, true)
 } else {
     listOf(videoId, sources, order, prioritizeSyllableSync)
+}
+
+/**
+ * Thread-safe bounded LRU cache for resolved lyrics, keyed by [lyricsLookupKey].
+ *
+ * Prevents replaying a track from downgrading a previously resolved word-synced
+ * result to line-synced due to transient network timeouts or rate limits.
+ */
+internal class LyricsResultCache(private val maxEntries: Int = 50) {
+    private val map: MutableMap<List<Any>, LyricsRepository.Result> =
+        Collections.synchronizedMap(
+            object : LinkedHashMap<List<Any>, LyricsRepository.Result>(maxEntries, 0.75f, true) {
+                override fun removeEldestEntry(
+                    eldest: Map.Entry<List<Any>, LyricsRepository.Result>,
+                ): Boolean = size > maxEntries
+            },
+        )
+
+    operator fun get(key: List<Any>): LyricsRepository.Result? = map[key]
+
+    fun size(): Int = map.size
+
+    fun putIfAllowed(
+        key: List<Any>,
+        result: LyricsRepository.Result?,
+        durationMs: Long,
+        isVideo: Boolean,
+        manualPick: Boolean,
+    ): Boolean {
+        if (manualPick || result == null || result.lines.isEmpty()) return false
+        if (durationMs <= 0L && !isVideo) return false
+        synchronized(map) {
+            val existing = map[key]
+            if (existing != null &&
+                existing.lines.hasWordSyncedLyrics() &&
+                !result.lines.hasWordSyncedLyrics()
+            ) {
+                return false
+            }
+            if (existing != null &&
+                EmbeddedLyrics.isSynced(existing.lines) &&
+                !EmbeddedLyrics.isSynced(result.lines) &&
+                !result.lines.hasWordSyncedLyrics()
+            ) {
+                return false
+            }
+            map[key] = result
+            return true
+        }
+    }
+}
+
+internal data class LyricsLookupOutcome(
+    val lines: List<LyricLine>?,
+    val source: LyricsSource?,
+)
+
+/**
+ * Whether [cached] satisfies the current request without any network race:
+ * always true for word-synced hits, and also true for line-synced hits when
+ * [prioritizeWordSync] is off.
+ */
+internal fun shouldUseCachedLyricsFastPath(
+    cached: LyricsRepository.Result,
+    prioritizeWordSync: Boolean,
+): Boolean = cached.lines.hasWordSyncedLyrics() || !prioritizeWordSync
+
+/**
+ * Whether embedded file lyrics are already good enough to skip the network:
+ * word-synced tags always are; line-synced tags only are when
+ * [prioritizeWordSync] is off.
+ */
+internal fun isEmbeddedLyricsSufficient(
+    embedded: List<LyricLine>,
+    prioritizeWordSync: Boolean,
+): Boolean = embedded.hasWordSyncedLyrics() || (!prioritizeWordSync && EmbeddedLyrics.isSynced(embedded))
+
+/**
+ * Resolves the final lyrics to publish after an automatic lookup completes:
+ * - A manual drawer pick ([picked]) always wins.
+ * - During a background upgrade over [cachedFallback] (which only runs when
+ *   [cachedFallback] was non-word-synced and `prioritizeWordSync == true`),
+ *   [found] replaces [cachedFallback] only if [found] is word-synced; otherwise
+ *   [cachedFallback] stays intact without clearing or downgrading.
+ * - When upgrading over [embeddedFallback], [found] must strictly improve
+ *   timing granularity (word-synced over line-synced/plain; timed over plain).
+ */
+internal fun resolveLyricsLookupOutcome(
+    picked: LyricsRepository.Result?,
+    found: LyricsRepository.Result?,
+    cachedFallback: LyricsRepository.Result?,
+    embeddedFallback: List<LyricLine>?,
+): LyricsLookupOutcome {
+    if (picked != null) return LyricsLookupOutcome(picked.lines, picked.source)
+    if (cachedFallback != null) {
+        return if (found != null && found.lines.hasWordSyncedLyrics()) {
+            LyricsLookupOutcome(found.lines, found.source)
+        } else {
+            LyricsLookupOutcome(cachedFallback.lines, cachedFallback.source)
+        }
+    }
+    if (embeddedFallback != null) {
+        val upgraded = found?.takeIf { candidate ->
+            if (EmbeddedLyrics.isSynced(embeddedFallback)) {
+                candidate.lines.hasWordSyncedLyrics()
+            } else {
+                candidate.lines.hasWordSyncedLyrics() || EmbeddedLyrics.isSynced(candidate.lines)
+            }
+        }
+        return if (upgraded != null) {
+            LyricsLookupOutcome(upgraded.lines, upgraded.source)
+        } else {
+            LyricsLookupOutcome(embeddedFallback, null)
+        }
+    }
+    return LyricsLookupOutcome(found?.lines, found?.source)
 }
 
 /**

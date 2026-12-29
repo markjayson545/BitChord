@@ -22,8 +22,12 @@ fun SyncedLyricsPanel(
     centerFocus: Boolean = false,
     /** Disables per-row RenderEffect blur (e.g. while TV motion artwork is active). */
     suppressBlur: Boolean = false,
-    /** Skips offscreen FBO layers and word-rise replays for low-RAM TV GPUs. */
+    /** Skips offscreen FBO layers and feathered DstIn masks for low-RAM TV GPUs. */
     lightweightMode: Boolean = false,
+    /** Uses Apple Music-style spotlight falloff and API 30 shadow-blur fallback for TV layouts. */
+    spotlightFalloff: Boolean = false,
+    /** Draw-phase 0..1 fraction indicating how much bottom controls overlap the lyrics panel. */
+    bottomClearanceFraction: () -> Float = { 0f },
     modifier: Modifier = Modifier,
 ) {
     LyricsPanel(
@@ -39,6 +43,8 @@ fun SyncedLyricsPanel(
         centerFocus = centerFocus,
         suppressBlur = suppressBlur,
         lightweightMode = lightweightMode,
+        spotlightFalloff = spotlightFalloff,
+        bottomClearanceFraction = bottomClearanceFraction,
         modifier = modifier,
     )
 }

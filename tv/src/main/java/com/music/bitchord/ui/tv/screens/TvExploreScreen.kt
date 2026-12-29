@@ -37,7 +37,7 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.model.withoutVideos
 import com.music.bitchord.data.settings.AppSettings
-import com.music.bitchord.playback.playSongs
+import com.music.bitchord.ui.tv.player.playTvSongs
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.screens.MOOD_CARD_ASPECT
 import com.music.bitchord.ui.tv.components.TvChromeScrollEffect
@@ -167,7 +167,7 @@ private fun TvMoodPage(
             TvShelfFeed(
                 shelves = visibleShelves,
             onPlaySong = { song ->
-                viewModel.viewModelScope.launch { mediaController?.playSongs(listOf(song), 0) }
+                viewModel.viewModelScope.launch { mediaController?.playTvSongs(listOf(song), 0) }
                 onNavigateToNowPlaying()
             },
             onSongMenu = { menuSong = it },

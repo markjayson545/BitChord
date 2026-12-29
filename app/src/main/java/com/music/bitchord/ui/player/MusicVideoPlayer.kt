@@ -44,11 +44,13 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.view.SurfaceView
 import android.view.View
 import java.io.File
 import com.music.bitchord.data.innertube.Innertube
 import com.music.bitchord.playback.StableSessionPlayer
+import com.music.bitchord.playback.smart.TrackAnalyzer
 import com.metrolist.innertubex.extraction.StreamResolveException
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.TrackLog
@@ -148,6 +150,9 @@ object MusicVideoLimits {
     /** Larger range chunks for >1080p (2K/4K) streams to avoid frequent HTTP Range opens. */
     @Volatile var highResInitialChunkBytes: Long = 512L * 1024
     @Volatile var highResChunkBytes: Long = 2L * 1024 * 1024
+
+    /** Enable 1-slot async next-chunk read-ahead inside ChunkedDataSource (TV video). */
+    @Volatile var prefetchNextChunk: Boolean = false
 }
 
 @OptIn(UnstableApi::class)
@@ -185,6 +190,138 @@ private object VideoDiskCache {
                 }
             }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+}
+
+/**
+ * Pure TV video slave sync math extracted from [MusicVideoEngine] so drift
+ * deadbands, lead-gate holds, preload seeks, and claim resync decisions are
+ * deterministic and unit-testable without an ExoPlayer instance.
+ */
+internal object TvVideoSyncPolicy {
+    const val TV_HARD_SEEK_DRIFT_MS = 700L
+    const val TV_SEEK_COOLDOWN_MS = 2_500L
+    const val TV_REBUFFER_GUARD_MS = 1_500L
+    const val TV_MIN_BUFFERED_FOR_SEEK_MS = 1_000L
+    const val TV_FORCE_SEEK_DRIFT_MS = 2_000L
+    const val TV_NUDGE_ENTER_MS = 80L
+    const val TV_NUDGE_EXIT_MS = 30L
+    const val TV_SPEED_UPDATE_COOLDOWN_MS = 400L
+    const val TV_MAX_NUDGE_FRACTION = 0.08f
+    const val TV_NUDGE_DIVISOR = 1_200f
+    const val TV_LEAD_RELEASE_MS = 50L
+    const val TV_LEAD_CORRECTION_THRESHOLD_MS = -350L
+    const val TV_SEEK_LEAD_CAP_MS = 2_500L
+    const val TV_SEEK_TOLERANCE_US = 500_000L
+    const val TV_CLAIM_RESYNC_THRESHOLD_MS = 150L
+    const val TV_PRELOAD_SEEK_THRESHOLD_MS = 250L
+    const val TV_TICK_CONVERGING_MS = 100L
+    const val TV_TICK_NORMAL_MS = 250L
+    const val TV_TICK_LOCKED_MS = 500L
+    const val TV_LOCKED_STREAK = 4
+
+    enum class LeadGateAction { HOLD, RELEASE, ONE_SHOT_SEEK }
+
+    sealed interface SyncDecision {
+        data class HardSeek(val targetPosMs: Long) : SyncDecision
+        data class AdjustSpeed(val targetSpeed: Float, val nudging: Boolean, val inSync: Boolean) : SyncDecision
+        data class KeepState(val nudging: Boolean, val inSync: Boolean) : SyncDecision
+    }
+
+    /**
+     * Never releases `playWhenReady = true` while ExoPlayer is still
+     * [Player.STATE_BUFFERING]. Once [Player.STATE_READY] arrives, triggers at
+     * most one corrective seek if audio overtook video by >350ms during buffer.
+     */
+    fun evaluateLeadGate(
+        playbackState: Int,
+        leadRemainingMs: Long,
+        nowMs: Long,
+        awaitingUntilMs: Long,
+        leadCorrectionDone: Boolean,
+    ): LeadGateAction {
+        if (playbackState != Player.STATE_READY) return LeadGateAction.HOLD
+        if (leadRemainingMs < TV_LEAD_CORRECTION_THRESHOLD_MS && !leadCorrectionDone) {
+            return LeadGateAction.ONE_SHOT_SEEK
+        }
+        return if (leadRemainingMs <= TV_LEAD_RELEASE_MS || nowMs >= awaitingUntilMs) {
+            LeadGateAction.RELEASE
+        } else {
+            LeadGateAction.HOLD
+        }
+    }
+
+    fun shouldPreloadSeek(
+        loadedId: String?,
+        requestedId: String,
+        surfacesEmpty: Boolean,
+        startPositionMs: Long?,
+        currentExoPosMs: Long,
+    ): Boolean {
+        if (loadedId == null || loadedId != requestedId || !surfacesEmpty || startPositionMs == null) {
+            return false
+        }
+        return abs(currentExoPosMs - startPositionMs.coerceAtLeast(0L)) > TV_PRELOAD_SEEK_THRESHOLD_MS
+    }
+
+    fun shouldClaimResync(
+        audioPlaying: Boolean,
+        exoPosMs: Long,
+        audioPosMs: Long,
+    ): Boolean = audioPlaying && abs(exoPosMs - audioPosMs) > TV_CLAIM_RESYNC_THRESHOLD_MS
+
+    fun syncTickIntervalMs(
+        awaitingLeadSync: Boolean,
+        nudgingSync: Boolean,
+        inSyncStreak: Int,
+    ): Long = when {
+        awaitingLeadSync || nudgingSync -> TV_TICK_CONVERGING_MS
+        inSyncStreak >= TV_LOCKED_STREAK -> TV_TICK_LOCKED_MS
+        else -> TV_TICK_NORMAL_MS
+    }
+
+    fun evaluateTvSync(
+        driftMs: Long,
+        audioPosMs: Long,
+        baseSpeed: Float,
+        currentSpeed: Float,
+        seekLeadMs: Long,
+        bufferedAheadMs: Long,
+        nowMs: Long,
+        lastSeekAtMs: Long,
+        lastRebufferEndedAtMs: Long,
+        lastSpeedChangeAtMs: Long,
+        wasNudging: Boolean,
+    ): SyncDecision {
+        val absDrift = abs(driftMs)
+        val canHardSeek = absDrift > TV_HARD_SEEK_DRIFT_MS &&
+            nowMs - lastSeekAtMs > TV_SEEK_COOLDOWN_MS &&
+            nowMs - lastRebufferEndedAtMs > TV_REBUFFER_GUARD_MS &&
+            (bufferedAheadMs >= TV_MIN_BUFFERED_FOR_SEEK_MS || absDrift > TV_FORCE_SEEK_DRIFT_MS)
+        if (canHardSeek) {
+            return SyncDecision.HardSeek((audioPosMs + seekLeadMs).coerceAtLeast(0L))
+        }
+
+        val nudging = when {
+            wasNudging -> absDrift > TV_NUDGE_EXIT_MS
+            else -> absDrift > TV_NUDGE_ENTER_MS
+        }
+        if (!nudging) {
+            val inSync = absDrift <= TV_NUDGE_EXIT_MS
+            return if (abs(currentSpeed - baseSpeed) > 0.005f && nowMs - lastSpeedChangeAtMs >= TV_SPEED_UPDATE_COOLDOWN_MS) {
+                SyncDecision.AdjustSpeed(targetSpeed = baseSpeed, nudging = false, inSync = inSync)
+            } else {
+                SyncDecision.KeepState(nudging = false, inSync = inSync)
+            }
+        }
+
+        val nudge = (-driftMs / TV_NUDGE_DIVISOR).coerceIn(-TV_MAX_NUDGE_FRACTION, TV_MAX_NUDGE_FRACTION)
+        val targetSpeed = baseSpeed * (1f + nudge)
+        return if (nowMs - lastSpeedChangeAtMs >= TV_SPEED_UPDATE_COOLDOWN_MS && abs(currentSpeed - targetSpeed) > 0.005f) {
+            SyncDecision.AdjustSpeed(targetSpeed = targetSpeed, nudging = true, inSync = false)
+        } else {
+            SyncDecision.KeepState(nudging = true, inSync = false)
+        }
     }
 }
 
@@ -230,6 +367,12 @@ object MusicVideoEngine {
     private var releaseJob: Job? = null
     private var lastSeekAt = 0L
     private var seekStartedAt = 0L
+    private var lastRebufferEndedAt = 0L
+    private var lastSpeedChangeAt = 0L
+    private var awaitingLeadSync = false
+    private var awaitingLeadUntil = 0L
+    private var leadCorrectionDone = false
+    private var wasBuffering = false
     private var inSyncStreak = 0
     private var nudgingSync = false
     @Volatile private var lastExtractUsedVisionOs = false
@@ -340,14 +483,20 @@ object MusicVideoEngine {
         ) {
             // A seek on the audio: follow it at once rather than on the next tick.
             lastSeekAt = 0L
+            lastSpeedChangeAt = 0L
+            awaitingLeadSync = false
+            leadCorrectionDone = false
             sync()
         }
     }
 
     private val playerListener = object : Player.Listener {
         override fun onRenderedFirstFrame() {
-            _frameOn.value = top()
-            _shownVideoId.value = loadedId
+            val topView = top()
+            _frameOn.value = topView
+            if (!awaitingLeadSync) {
+                _shownVideoId.value = loadedId
+            }
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -359,10 +508,24 @@ object MusicVideoEngine {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_READY && seekStartedAt > 0L) {
-                val took = System.currentTimeMillis() - seekStartedAt
-                seekLeadMs = ((seekLeadMs + took) / 2).coerceIn(0L, 1_500L)
-                seekStartedAt = 0L
+            if (playbackState == Player.STATE_BUFFERING) {
+                wasBuffering = true
+            } else if (playbackState == Player.STATE_READY) {
+                val now = SystemClock.elapsedRealtime()
+                if (wasBuffering) {
+                    lastRebufferEndedAt = now
+                    wasBuffering = false
+                }
+                if (seekStartedAt > 0L) {
+                    val took = (now - seekStartedAt).coerceAtLeast(0L)
+                    val cap = if (MusicVideoLimits.useCompactBuffer) {
+                        TvVideoSyncPolicy.TV_SEEK_LEAD_CAP_MS
+                    } else {
+                        1_500L
+                    }
+                    seekLeadMs = ((seekLeadMs + took) / 2).coerceIn(0L, cap)
+                    seekStartedAt = 0L
+                }
             }
         }
 
@@ -423,7 +586,31 @@ object MusicVideoEngine {
         if (top() === view) {
             _frameOn.value = null
             attachSurface(exo, view)
-            repaint()
+            val audio = controller
+            val audioPos = (StableSessionPlayer.running?.currentPosition ?: audio?.currentPosition ?: 0L).coerceAtLeast(0L)
+            val sameLoaded = loadedId != null &&
+                audio?.currentMediaItem?.mediaId == loadedId &&
+                exo.playbackState != Player.STATE_IDLE
+            if (sameLoaded && TvVideoSyncPolicy.shouldClaimResync(audio?.isPlaying == true, exo.currentPosition, audioPos)) {
+                val cap = if (MusicVideoLimits.useCompactBuffer) TvVideoSyncPolicy.TV_SEEK_LEAD_CAP_MS else 1_500L
+                val lead = seekLeadMs.coerceIn(400L, cap)
+                val dur = audio?.duration?.takeIf { it > 0L }
+                val target = if (dur != null) {
+                    (audioPos + lead).coerceAtMost((dur - 500L).coerceAtLeast(audioPos))
+                } else {
+                    audioPos + lead
+                }
+                _shownVideoId.value = null
+                awaitingLeadSync = true
+                leadCorrectionDone = false
+                awaitingLeadUntil = SystemClock.elapsedRealtime() + 3_500L
+                exo.playWhenReady = false
+                exo.seekTo(target)
+                lastSeekAt = 0L
+                seekStartedAt = SystemClock.elapsedRealtime()
+            } else {
+                repaint()
+            }
         }
         refresh()
         return release@{
@@ -464,9 +651,9 @@ object MusicVideoEngine {
             if (MusicVideoLimits.useCompactBuffer) {
                 val renderersFactory = DefaultRenderersFactory(context)
                     .setEnableDecoderFallback(true)
-                    .setAllowedVideoJoiningTimeMs(0L)
+                    .setAllowedVideoJoiningTimeMs(2_000L)
                     .apply {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             forceEnableMediaCodecAsynchronousQueueing()
                         }
                     }
@@ -478,7 +665,12 @@ object MusicVideoEngine {
                         )
                     },
                 )
-                setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                setSeekParameters(
+                    SeekParameters(
+                        TvVideoSyncPolicy.TV_SEEK_TOLERANCE_US,
+                        TvVideoSyncPolicy.TV_SEEK_TOLERANCE_US,
+                    ),
+                )
                 // Primed for the platform's decoder pipeline latency (TV OMX needs ~650-750ms)
                 // with no display mode/frame-rate switch for a picture following audio.
                 setLoadControl(
@@ -565,7 +757,21 @@ object MusicVideoEngine {
             if (keepForSwitchBack) {
                 syncJob?.cancel()
                 syncJob = null
-                player?.playWhenReady = false
+                awaitingLeadSync = false
+                leadCorrectionDone = false
+                TrackAnalyzer.pausedForVideo = false
+                if (MusicVideoLimits.useCompactBuffer) {
+                    // Release HW MediaCodec immediately on TV so CanvasArtworkPlayer
+                    // never contends for a second decoder; URL cache + ExoPlayer stay warm.
+                    player?.stop()
+                    player?.clearMediaItems()
+                    loadedId = null
+                    loadedProfile = null
+                    _shownVideoId.value = null
+                    _frameOn.value = null
+                } else {
+                    player?.playWhenReady = false
+                }
                 return
             }
             // The picture is kept through the grace period after its last
@@ -618,7 +824,25 @@ object MusicVideoEngine {
      */
     fun preload(videoId: String, startPositionMs: Long? = null, context: Context? = null) {
         if (!MusicVideoLimits.preloadEnabled) return
-        if (videoId.isBlank() || videoId in noPicture || videoId == loadedId) return
+        if (videoId.isBlank() || videoId in noPicture) return
+        if (videoId == loadedId) {
+            val exo = player
+            if (exo != null &&
+                TvVideoSyncPolicy.shouldPreloadSeek(
+                    loadedId = loadedId,
+                    requestedId = videoId,
+                    surfacesEmpty = surfaces.isEmpty(),
+                    startPositionMs = startPositionMs,
+                    currentExoPosMs = exo.currentPosition,
+                )
+            ) {
+                exo.playWhenReady = false
+                exo.seekTo(startPositionMs!!.coerceAtLeast(0L))
+                lastSeekAt = 0L
+                leadCorrectionDone = false
+            }
+            return
+        }
         if (context != null && MusicVideoLimits.useCompactBuffer) {
             VideoDiskCache.ensureAsync(context)
         }
@@ -669,8 +893,9 @@ object MusicVideoEngine {
     ) {
         if (!MusicVideoLimits.useCompactBuffer) return
         val cache = VideoDiskCache.getIfReady() ?: return
-        // Avoid competing for bandwidth while a video is actively buffering on screen.
-        if (surfaces.isNotEmpty() && player?.playbackState == Player.STATE_BUFFERING) return
+        // Avoid competing for bandwidth while a video is actively buffering or building cushion on screen.
+        val activeAheadMs = player?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0L) } ?: 0L
+        if (surfaces.isNotEmpty() && (player?.playbackState == Player.STATE_BUFFERING || activeAheadMs < 10_000L)) return
         val key = "$videoId:$cap"
         if (cache.getCachedBytes(key, 0L, PREFETCH_HEAD_BYTES) >= PREFETCH_HEAD_BYTES / 2) return
         prefetchJob?.cancel()
@@ -703,7 +928,7 @@ object MusicVideoEngine {
     private fun putCachedStream(videoId: String, cap: Int, stream: InnerTubeXResolver.VideoStream) {
         val key = videoId to cap
         streams.remove(key)
-        streams[key] = stream to System.currentTimeMillis()
+        streams[key] = stream to SystemClock.elapsedRealtime()
         while (streams.size > MAX_CACHED_STREAMS) streams.remove(streams.keys.first())
     }
 
@@ -881,6 +1106,10 @@ object MusicVideoEngine {
         prefetchJob = null
         inSyncStreak = 0
         nudgingSync = false
+        awaitingLeadSync = false
+        leadCorrectionDone = false
+        lastSpeedChangeAt = 0L
+        if (!prepareOnly) TrackAnalyzer.pausedForVideo = true
         val sameVideo = loadedId == videoId
         loadedId = videoId
         loadedProfile = null
@@ -949,6 +1178,7 @@ object MusicVideoEngine {
                         upstream,
                         streamChunk,
                         initChunk,
+                        prefetchUpstreamFactory = upstream.takeIf { MusicVideoLimits.prefetchNextChunk },
                     ),
                 )
             } else {
@@ -962,23 +1192,44 @@ object MusicVideoEngine {
             if (stream.aspect > 0f) _aspect.value = stream.aspect
             _quality.value = _quality.value.copy(heights = stream.heights, activeHeight = stream.height)
             loadedProfile = stream.profileId
-            // Exactly at the audio, not ahead of it: the lead offset is for
-            // drift seeks still landing, and on a cold load it only bought a
-            // guaranteed correcting seek right behind the first frame.
+            // On TV (compact buffer), mid-song starts lead the audio so the 4K
+            // decoder finishes buffering and lands its first frame while audio
+            // catches up — avoiding a guaranteed post-join hard seek/flush.
             val ctl = controller
             val liveAudioPos = StableSessionPlayer.running?.currentPosition ?: ctl?.currentPosition
-            val start = startPositionMs?.coerceAtLeast(0L)
-                ?: if (ctl?.currentMediaItem?.mediaId == videoId) {
-                    (liveAudioPos ?: 0L).coerceAtLeast(0L)
-                } else {
-                    0L
+            val isMidSongTvStart = !prepareOnly &&
+                MusicVideoLimits.useCompactBuffer &&
+                ctl?.isPlaying == true &&
+                ctl.currentMediaItem?.mediaId == videoId &&
+                startPositionMs == null
+            val live = (liveAudioPos ?: 0L).coerceAtLeast(0L)
+            val start = when {
+                startPositionMs != null -> startPositionMs.coerceAtLeast(0L)
+                isMidSongTvStart && live > 0L -> {
+                    val startLead = if (cap > AUTO_HEIGHT || stream.height > AUTO_HEIGHT) 1_600L else 800L
+                    val dur = ctl?.duration?.takeIf { it > 0L }
+                    val target = if (dur != null) {
+                        (live + startLead).coerceAtMost((dur - 1_500L).coerceAtLeast(live))
+                    } else {
+                        live + startLead
+                    }
+                    awaitingLeadSync = target > live + 150L
+                    if (awaitingLeadSync) {
+                        leadCorrectionDone = false
+                        awaitingLeadUntil = SystemClock.elapsedRealtime() + 3_500L
+                    }
+                    target
                 }
+                ctl?.currentMediaItem?.mediaId == videoId -> live
+                else -> 0L
+            }
             exo.setMediaSource(source, start)
-            exo.playWhenReady = !prepareOnly && ctl?.isPlaying == true &&
+            exo.playWhenReady = !prepareOnly && !awaitingLeadSync && ctl?.isPlaying == true &&
                 ctl.currentMediaItem?.mediaId == videoId
             exo.prepare()
-            lastSeekAt = System.currentTimeMillis()
-            seekStartedAt = lastSeekAt
+            val now = SystemClock.elapsedRealtime()
+            lastSeekAt = if (prepareOnly) 0L else now
+            seekStartedAt = if (prepareOnly) 0L else now
             // A pre-buffered picture has no surface and nobody following its
             // clock yet; the sync loop starts when one claims it (refresh).
             if (!prepareOnly) startSync()
@@ -988,7 +1239,7 @@ object MusicVideoEngine {
     private fun cachedStream(videoId: String, cap: Int): InnerTubeXResolver.VideoStream? {
         val key = videoId to cap
         val (stream, at) = streams[key] ?: return null
-        if (System.currentTimeMillis() - at > STREAM_TTL_MS) {
+        if (SystemClock.elapsedRealtime() - at > STREAM_TTL_MS) {
             streams.remove(key)
             return null
         }
@@ -1004,6 +1255,10 @@ object MusicVideoEngine {
         prefetchJob = null
         inSyncStreak = 0
         nudgingSync = false
+        awaitingLeadSync = false
+        leadCorrectionDone = false
+        lastSpeedChangeAt = 0L
+        TrackAnalyzer.pausedForVideo = false
         loadedId = null
         loadedProfile = null
         _shownVideoId.value = null
@@ -1018,15 +1273,20 @@ object MusicVideoEngine {
 
     private fun startSync() {
         if (syncJob?.isActive == true) return
+        TrackAnalyzer.pausedForVideo = true
         inSyncStreak = 0
         nudgingSync = false
         syncJob = scope.launch {
             while (isActive) {
                 sync()
-                val interval = when {
-                    MusicVideoLimits.useCompactBuffer && inSyncStreak >= 3 -> 600L
-                    inSyncStreak >= 4 -> 500L
-                    else -> SYNC_EVERY_MS
+                val interval = if (MusicVideoLimits.useCompactBuffer) {
+                    TvVideoSyncPolicy.syncTickIntervalMs(awaitingLeadSync, nudgingSync, inSyncStreak)
+                } else {
+                    when {
+                        awaitingLeadSync -> 50L
+                        inSyncStreak >= 4 -> 500L
+                        else -> SYNC_EVERY_MS
+                    }
                 }
                 delay(interval)
             }
@@ -1037,18 +1297,62 @@ object MusicVideoEngine {
     private fun sync() {
         val audio = controller ?: return
         val exo = player ?: return
-        if (loadedId == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) return
+        if (loadedId == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) {
+            awaitingLeadSync = false
+            return
+        }
         val speed = audio.playbackParameters.speed
         val audioPos = StableSessionPlayer.running?.currentPosition ?: audio.currentPosition
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (!audio.isPlaying) {
             inSyncStreak = 0
             nudgingSync = false
+            awaitingLeadSync = false
+            leadCorrectionDone = false
             exo.playWhenReady = false
             setSpeed(exo, speed)
             // Paused: the exact frame, so a scrub shows where it lands.
             if (abs(exo.currentPosition - audioPos) > 40L && now - lastSeekAt > 120L) seek(exo, audioPos)
+            if (_frameOn.value === top() && _shownVideoId.value == null) {
+                _shownVideoId.value = loadedId
+            }
             return
+        }
+        if (awaitingLeadSync) {
+            val leadRemaining = exo.currentPosition - audioPos
+            when (
+                TvVideoSyncPolicy.evaluateLeadGate(
+                    playbackState = exo.playbackState,
+                    leadRemainingMs = leadRemaining,
+                    nowMs = now,
+                    awaitingUntilMs = awaitingLeadUntil,
+                    leadCorrectionDone = leadCorrectionDone,
+                )
+            ) {
+                TvVideoSyncPolicy.LeadGateAction.HOLD -> {
+                    exo.playWhenReady = false
+                    return
+                }
+                TvVideoSyncPolicy.LeadGateAction.ONE_SHOT_SEEK -> {
+                    leadCorrectionDone = true
+                    _shownVideoId.value = null
+                    val cap = if (MusicVideoLimits.useCompactBuffer) TvVideoSyncPolicy.TV_SEEK_LEAD_CAP_MS else 1_500L
+                    val lead = seekLeadMs.coerceIn(400L, cap)
+                    awaitingLeadUntil = now + 3_500L
+                    exo.playWhenReady = false
+                    seek(exo, audioPos + lead)
+                    return
+                }
+                TvVideoSyncPolicy.LeadGateAction.RELEASE -> {
+                    awaitingLeadSync = false
+                    exo.playWhenReady = true
+                    setSpeed(exo, speed)
+                    lastSpeedChangeAt = now
+                    if (_frameOn.value === top() && _shownVideoId.value == null) {
+                        _shownVideoId.value = loadedId
+                    }
+                }
+            }
         }
         exo.playWhenReady = true
         if (exo.playbackState == Player.STATE_BUFFERING) {
@@ -1057,33 +1361,45 @@ object MusicVideoEngine {
             return
         }
         val drift = exo.currentPosition - audioPos
-        // Compact (TV) decoders pay seconds per seek to a keyframe off a slow
-        // network/storage; tolerate more drift and seek less often there.
-        val driftLimit = if (MusicVideoLimits.useCompactBuffer) 850L else SEEK_DRIFT_MS
-        val cooldown = if (MusicVideoLimits.useCompactBuffer) 2_500L else SEEK_COOLDOWN_MS
-        if (abs(drift) > driftLimit) {
-            inSyncStreak = 0
-            nudgingSync = false
-            if (now - lastSeekAt > cooldown) seek(exo, audioPos + seekLeadMs)
+        if (MusicVideoLimits.useCompactBuffer) {
+            val bufferedAheadMs = (exo.bufferedPosition - exo.currentPosition).coerceAtLeast(0L)
+            when (
+                val decision = TvVideoSyncPolicy.evaluateTvSync(
+                    driftMs = drift,
+                    audioPosMs = audioPos,
+                    baseSpeed = speed,
+                    currentSpeed = exo.playbackParameters.speed,
+                    seekLeadMs = seekLeadMs,
+                    bufferedAheadMs = bufferedAheadMs,
+                    nowMs = now,
+                    lastSeekAtMs = lastSeekAt,
+                    lastRebufferEndedAtMs = lastRebufferEndedAt,
+                    lastSpeedChangeAtMs = lastSpeedChangeAt,
+                    wasNudging = nudgingSync,
+                )
+            ) {
+                is TvVideoSyncPolicy.SyncDecision.HardSeek -> {
+                    inSyncStreak = 0
+                    nudgingSync = false
+                    seek(exo, decision.targetPosMs)
+                }
+                is TvVideoSyncPolicy.SyncDecision.AdjustSpeed -> {
+                    nudgingSync = decision.nudging
+                    if (decision.inSync) inSyncStreak++ else inSyncStreak = 0
+                    setSpeed(exo, decision.targetSpeed)
+                    lastSpeedChangeAt = now
+                }
+                is TvVideoSyncPolicy.SyncDecision.KeepState -> {
+                    nudgingSync = decision.nudging
+                    if (decision.inSync) inSyncStreak++ else inSyncStreak = 0
+                }
+            }
             return
         }
-        if (MusicVideoLimits.useCompactBuffer) {
-            // Hysteresis dead-zone prevents constant ±speed tweaks that cause
-            // frame drops/duplicates on high-latency TV OMX decoders.
-            val absDrift = abs(drift)
-            if (nudgingSync) {
-                if (absDrift <= 35L) nudgingSync = false
-            } else if (absDrift > 85L) {
-                nudgingSync = true
-            }
-            if (!nudgingSync) {
-                inSyncStreak++
-                setSpeed(exo, speed)
-            } else {
-                inSyncStreak = 0
-                val nudge = (-drift / 2000f).coerceIn(-0.04f, 0.04f)
-                setSpeed(exo, speed * (1f + nudge))
-            }
+        if (abs(drift) > SEEK_DRIFT_MS) {
+            inSyncStreak = 0
+            nudgingSync = false
+            if (now - lastSeekAt > SEEK_COOLDOWN_MS) seek(exo, audioPos + seekLeadMs)
             return
         }
         if (abs(drift) < 40L) {
@@ -1097,7 +1413,7 @@ object MusicVideoEngine {
     }
 
     private fun seek(exo: ExoPlayer, positionMs: Long) {
-        lastSeekAt = System.currentTimeMillis()
+        lastSeekAt = SystemClock.elapsedRealtime()
         seekStartedAt = lastSeekAt
         exo.seekTo(positionMs.coerceAtLeast(0L))
     }

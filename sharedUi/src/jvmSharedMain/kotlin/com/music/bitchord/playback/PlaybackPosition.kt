@@ -49,7 +49,7 @@ class PlaybackPosition {
         private set
 
     /** Only publish a new seek identity together with its landing position, never the old reading. */
-    internal var sampledSeeks by mutableIntStateOf(0)
+    var sampledSeeks by mutableIntStateOf(0)
         private set
 
     /**

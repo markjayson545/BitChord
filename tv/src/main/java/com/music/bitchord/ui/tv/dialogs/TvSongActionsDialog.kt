@@ -28,7 +28,9 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OndemandVideo
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.Text
@@ -62,7 +64,7 @@ import com.music.bitchord.data.settings.TvSettings
 import com.music.bitchord.playback.SleepTimer
 import com.music.bitchord.playback.beginRadioQueue
 import com.music.bitchord.playback.commitRadioQueue
-import com.music.bitchord.playback.playSongs
+import com.music.bitchord.ui.tv.player.playTvSongs
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.ui.MainViewModel
 import com.music.bitchord.ui.player.MusicVideoEngine
@@ -128,6 +130,10 @@ fun TvSongActionMenuDialog(
     isVideoVersion: Boolean = song.isVideo,
     versionMissing: Boolean = false,
     showVideoQuality: Boolean = false,
+    onOpenDevices: (() -> Unit)? = null,
+    devicesValue: String? = null,
+    guestQrVisible: Boolean = false,
+    onToggleGuestQr: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -189,7 +195,7 @@ fun TvSongActionMenuDialog(
                     onClick = {
                         mediaController?.let {
                             if (it.mediaItemCount == 0) {
-                                viewModel.viewModelScope.launch { it.playSongs(listOf(song), 0) }
+                                viewModel.viewModelScope.launch { it.playTvSongs(listOf(song), 0) }
                             } else {
                                 val insertAt = (it.currentMediaItemIndex + 1).coerceIn(0, it.mediaItemCount)
                                 it.addMediaItem(insertAt, song.toMediaItem())
@@ -207,7 +213,7 @@ fun TvSongActionMenuDialog(
                     onClick = {
                         mediaController?.let {
                             if (it.mediaItemCount == 0) {
-                                viewModel.viewModelScope.launch { it.playSongs(listOf(song), 0) }
+                                viewModel.viewModelScope.launch { it.playTvSongs(listOf(song), 0) }
                             } else {
                                 it.addMediaItem(song.toMediaItem())
                             }
@@ -296,7 +302,7 @@ fun TvSongActionMenuDialog(
                     onClick = { sheet = SongSheet.MusicQuality },
                 )
             }
-            if (showVideoQuality) {
+            if (showVideoQuality || isVideoVersion) {
                 item(contentType = "action") {
                     val qualityLabel = videoQuality.held?.let(::tvVideoQualityLabel)
                         ?: videoQuality.activeHeight?.let { "Auto (${tvVideoQualityLabel(it)})" }
@@ -306,6 +312,32 @@ fun TvSongActionMenuDialog(
                         value = qualityLabel,
                         trailingIcon = Icons.Rounded.OndemandVideo,
                         onClick = { sheet = SongSheet.VideoQuality },
+                    )
+                }
+            }
+            if (onOpenDevices != null) {
+                item(contentType = "action") {
+                    TvListRow(
+                        title = "Devices",
+                        value = devicesValue,
+                        trailingIcon = Icons.Rounded.PhoneAndroid,
+                        onClick = {
+                            onDismiss()
+                            onOpenDevices()
+                        },
+                    )
+                }
+            }
+            if (onToggleGuestQr != null) {
+                item(contentType = "action") {
+                    TvListRow(
+                        title = "Guest Karaoke QR",
+                        value = if (guestQrVisible) "On" else "Off",
+                        trailingIcon = Icons.Rounded.QrCode2,
+                        onClick = {
+                            onToggleGuestQr()
+                            onDismiss()
+                        },
                     )
                 }
             }
@@ -367,7 +399,7 @@ private suspend fun MediaController.startStation(song: Song) {
         if (index > 0) removeMediaItems(0, index)
         addMediaItems(1, related.map { it.toMediaItem() })
     } else {
-        playSongs(listOf(song) + related, 0)
+        playTvSongs(listOf(song) + related, 0)
     }
     commitRadioQueue()
 }

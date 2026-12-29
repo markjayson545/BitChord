@@ -94,6 +94,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -382,6 +383,41 @@ private val GAP_ROW_SPACING = 16.dp
  */
 private val LINE_FALLOFF_ALPHA = floatArrayOf(1f, 0.8f, 0.7f, 0.58f, 0.46f)
 private val LINE_FALLOFF_BLUR = arrayOf(0.dp, 1.dp, 1.dp, 1.7.dp, 2.4.dp)
+
+/**
+ * Apple Music-style spotlight falloff for 10-foot TV layouts: only the
+ * centered active line stays crisp and bright while neighbors soften and dim.
+ */
+private val LINE_FALLOFF_ALPHA_SPOTLIGHT = floatArrayOf(1f, 0.62f, 0.46f, 0.34f, 0.24f)
+private val LINE_FALLOFF_BLUR_SPOTLIGHT = arrayOf(0.dp, 0.8.dp, 1.4.dp, 2.0.dp, 2.4.dp)
+
+/** Slightly taller word-by-word lift for 10-foot TV readability. */
+private val TV_WORD_RISE = 3.dp
+
+/**
+ * Produces a light, readable GPU-blurred text shadow fallback for platforms
+ * without RenderEffect blur (Android 11 / API 30). When [blurRadius] is near
+ * zero, returns the original [style] and [color] unchanged.
+ */
+@Composable
+private fun blurredStyleAndColor(
+    style: TextStyle,
+    color: Color,
+    blurRadius: Dp,
+): Pair<TextStyle, Color> {
+    if (blurRadius <= 0.25.dp) return style to color
+    val density = LocalDensity.current
+    val blurPx = with(density) { (blurRadius.toPx() * 1.2f).coerceIn(1f, 4.5f) }
+    val blurredStyle = style.copy(
+        shadow = Shadow(
+            // Constant shadow color keeps Skia's glyph-mask cache warm across opacity transitions.
+            color = Color.White.copy(alpha = 0.28f),
+            offset = Offset.Zero,
+            blurRadius = blurPx,
+        ),
+    )
+    return blurredStyle to color.copy(alpha = (color.alpha * 0.68f).coerceAtLeast(0.18f))
+}
 
 /**
  * The same falloff for a phone, where the sung line is read from the top and
@@ -834,6 +870,8 @@ private fun SweptLyricLine(
     glowLayerOutset: Dp = 0.dp,
     feather: Boolean = false,
     rise: Boolean = true,
+    wordRise: Dp = WORD_RISE,
+    softBlurRadius: Dp = 0.dp,
     alignEnd: Boolean = false,
     laneLocked: Boolean = false,
     translationProgress: State<Float>? = null,
@@ -915,7 +953,7 @@ private fun SweptLyricLine(
                             line = line,
                             positionMs = drawnAt(),
                             inset = glowRoom.toPx(),
-                            peak = WORD_RISE.toPx(),
+                            peak = wordRise.toPx(),
                             growth = growth,
                         )
                     }
@@ -927,6 +965,8 @@ private fun SweptLyricLine(
     val sweep = Modifier.drawWithContent {
         val position = drawnAt()
         when {
+            // Past lines with shadow blur are already rendered identically by the dim copy underneath.
+            position >= line.endMs && softBlurRadius > 0.dp && dimAlpha >= 0.99f -> Unit
             // Sung and done with: all of it is lit. Checked first so the lines
             // above and below the playing one — which are in this same state
             // for minutes at a time — cost a comparison per frame rather than
@@ -940,6 +980,8 @@ private fun SweptLyricLine(
         }
     }
 
+    val (dimStyle, dimColor) = blurredStyleAndColor(style, color.copy(alpha = dimAlpha), softBlurRadius)
+    val (litStyle, litColor) = blurredStyleAndColor(style, color, softBlurRadius)
     val right = alignsRight(line.text, alignEnd, laneLocked)
     Box(
         modifier.lyricParticles(layout, translationProgress, glowRoom),
@@ -947,8 +989,8 @@ private fun SweptLyricLine(
     ) {
         Text(
             text = line.text,
-            style = style,
-            color = color.copy(alpha = dimAlpha),
+            style = dimStyle,
+            color = dimColor,
             maxLines = maxLines,
             overflow = overflow,
             onTextLayout = { layout = it },
@@ -985,7 +1027,7 @@ private fun SweptLyricLine(
                             line = line,
                             positionMs = drawnAt(),
                             inset = glowRoom.toPx(),
-                            peak = WORD_RISE.toPx(),
+                            peak = wordRise.toPx(),
                             growth = growth,
                         )
                     },
@@ -993,8 +1035,8 @@ private fun SweptLyricLine(
         }
         Text(
             text = line.text,
-            style = style,
-            color = color,
+            style = litStyle,
+            color = litColor,
             maxLines = maxLines,
             overflow = overflow,
             // The feather erases into this layer, so the layer has to exist —
@@ -1847,8 +1889,12 @@ internal fun LyricsPanel(
     focusTop: Dp? = null,
     /** Disables per-row RenderEffect blur without altering global settings. */
     suppressBlur: Boolean = false,
-    /** Skips offscreen FBO layers, feathered DstIn masks, and word-rise replays for low-RAM TV GPUs. */
+    /** Skips offscreen FBO layers and feathered DstIn masks for low-RAM TV GPUs. */
     lightweightMode: Boolean = false,
+    /** Uses Apple Music-style spotlight falloff and API 30 shadow-blur fallback for TV layouts. */
+    spotlightFalloff: Boolean = false,
+    /** Draw-phase 0..1 fraction indicating how much bottom controls overlap the lyrics panel. */
+    bottomClearanceFraction: () -> Float = { 0f },
     modifier: Modifier = Modifier,
 ) {
     val panelPlaying = isPlaying && active
@@ -1857,7 +1903,7 @@ internal fun LyricsPanel(
         playhead = playhead,
         isPlaying = isPlaying,
         active = active,
-        targetFps = if (lightweightMode) 30 else 60,
+        targetFps = 60,
     )
     val subReveal = rememberSubLyricsReveal(subLines, trackKey)
 
@@ -2129,7 +2175,11 @@ internal fun LyricsPanel(
         ),
         verticalArrangement = Arrangement.spacedBy(0.dp),
     ) {
-        val blurEnabled = isSynced && !disableBlur && lyricsBlur && renderEffectBlurSupported
+        val useRenderEffectBlur = isSynced && !disableBlur && lyricsBlur && renderEffectBlurSupported
+        val useSoftShadowBlur = spotlightFalloff && isSynced && !disableBlur && lyricsBlur && !renderEffectBlurSupported
+        val blurEnabled = useRenderEffectBlur
+        val blurTable = if (spotlightFalloff) LINE_FALLOFF_BLUR_SPOTLIGHT else LINE_FALLOFF_BLUR
+        val rowWordRise = if (spotlightFalloff) TV_WORD_RISE else WORD_RISE
         itemsIndexed(
             items = lines,
             contentType = { _, line -> if (line.isGap) "gap" else "line" },
@@ -2179,19 +2229,35 @@ internal fun LyricsPanel(
             // rows around it stay readable so you can follow back over what was
             // just sung as well as ahead, and everything past that recedes to
             // the same floor rather than fading to nothing.
-            val falloff = if (centerFocus) LINE_FALLOFF_ALPHA else LINE_FALLOFF_ALPHA_PHONE
+            val falloff = when {
+                spotlightFalloff -> LINE_FALLOFF_ALPHA_SPOTLIGHT
+                centerFocus -> LINE_FALLOFF_ALPHA
+                else -> LINE_FALLOFF_ALPHA_PHONE
+            }
             val step = distance.coerceAtMost(falloff.lastIndex)
-            val blur by if (blurEnabled) {
-                animateDpAsState(
-                    targetValue = when {
-                        browsing || isActive -> 0.dp
-                        else -> LINE_FALLOFF_BLUR[step.coerceAtMost(LINE_FALLOFF_BLUR.lastIndex)]
-                    },
-                    animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
-                    label = "lyricBlur",
-                )
+            val targetBlur = when {
+                (!useRenderEffectBlur && !useSoftShadowBlur) || browsing || isActive -> 0.dp
+                else -> blurTable[step.coerceAtMost(blurTable.lastIndex)]
+            }
+            val blur by if (useRenderEffectBlur) {
+                if (reduceAnimation) {
+                    rememberUpdatedState(targetBlur)
+                } else {
+                    animateDpAsState(
+                        targetValue = targetBlur,
+                        animationSpec = tween(LYRIC_SETTLE_MS, easing = LYRIC_EASING),
+                        label = "lyricBlur",
+                    )
+                }
             } else {
                 rememberUpdatedState(0.dp)
+            }
+            // Quantize API 30 shadow blur to 2 fixed discrete radii so Skia caches
+            // only 2 blurred mask sets instead of churning font cache per frame.
+            val softBlurRadius = when {
+                !useSoftShadowBlur || browsing || isActive -> 0.dp
+                step <= 1 -> 1.0.dp
+                else -> 2.0.dp
             }
             val lineAlpha by animateFloatAsState(
                 targetValue = when {
@@ -2366,11 +2432,21 @@ internal fun LyricsPanel(
                             val info = listState.layoutInfo
                             val item = info.visibleItemsInfo.firstOrNull { it.index == index }
                             if (item != null) {
-                                val edgePx = 96.dp.toPx()
+                                val edgePx = if (spotlightFalloff) 140.dp.toPx() else 96.dp.toPx()
                                 val itemCenter = item.offset + item.size * 0.5f
-                                val topFade = ((itemCenter - info.viewportStartOffset) / edgePx).coerceIn(0f, 1f)
+                                val yInViewport = itemCenter - info.viewportStartOffset
+                                val topFade = (yInViewport / edgePx).coerceIn(0f, 1f)
                                 val bottomFade = ((info.viewportEndOffset - itemCenter) / edgePx).coerceIn(0f, 1f)
-                                lineAlpha * minOf(topFade, bottomFade)
+                                val controls = bottomClearanceFraction().coerceIn(0f, 1f)
+                                val controlsFade = if (controls > 0.001f) {
+                                    val fadeStart = viewportHeight * 0.60f
+                                    val fadeEnd = viewportHeight * 0.76f
+                                    val t = ((yInViewport - fadeStart) / (fadeEnd - fadeStart)).coerceIn(0f, 1f)
+                                    1f - t * controls
+                                } else {
+                                    1f
+                                }
+                                lineAlpha * minOf(topFade, bottomFade) * controlsFade
                             } else {
                                 lineAlpha
                             }
@@ -2517,6 +2593,8 @@ internal fun LyricsPanel(
                         room = GLOW_ROOM,
                         alignEnd = alignEnd,
                         laneLocked = duet,
+                        wordRise = rowWordRise,
+                        softBlurRadius = softBlurRadius,
                         lightweightMode = lightweightMode,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -2536,6 +2614,8 @@ internal fun LyricsPanel(
                             alignEnd = alignEnd,
                             laneLocked = true,
                             rise = false,
+                            wordRise = rowWordRise,
+                            softBlurRadius = softBlurRadius,
                             lightweightMode = lightweightMode,
                             // Only the rows actually in front of the reader get the
                             // particle pass. Sixty rows' worth of glyph boxes is a
@@ -2579,6 +2659,8 @@ internal fun LyricsPanel(
                                 alignEnd = alignEnd,
                                 laneLocked = duet,
                                 rise = false,
+                                wordRise = rowWordRise,
+                                softBlurRadius = softBlurRadius,
                                 lightweightMode = lightweightMode,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2607,6 +2689,8 @@ internal fun LyricsPanel(
                                         alignEnd = alignEnd,
                                         laneLocked = duet,
                                         rise = false,
+                                        wordRise = rowWordRise,
+                                        softBlurRadius = softBlurRadius,
                                         lightweightMode = lightweightMode,
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -2659,6 +2743,8 @@ private fun PanelVoice(
      * movement competes with the line being read and makes the row look busy.
      */
     rise: Boolean = true,
+    wordRise: Dp = WORD_RISE,
+    softBlurRadius: Dp = 0.dp,
     lightweightMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -2691,7 +2777,9 @@ private fun PanelVoice(
             glowAlpha = glowAlpha,
             glowRoom = room,
             feather = isActive && !lightweightMode,
-            rise = rise && !lightweightMode,
+            rise = rise,
+            wordRise = wordRise,
+            softBlurRadius = softBlurRadius,
             alignEnd = alignEnd,
             laneLocked = laneLocked,
             translationProgress = translationProgress,
@@ -2715,7 +2803,9 @@ private fun PanelVoice(
             glowAlpha = glowAlpha,
             glowRoom = room,
             feather = isActive && !lightweightMode,
-            rise = rise && !lightweightMode,
+            rise = rise,
+            wordRise = wordRise,
+            softBlurRadius = softBlurRadius,
             alignEnd = alignEnd,
             laneLocked = laneLocked,
             translationProgress = translationProgress,
@@ -2735,11 +2825,12 @@ private fun PanelVoice(
             targetValue = if (!synced || sung || isActive) 1f else UNSUNG_ALPHA,
             label = "lyricLit",
         )
+        val (plainStyle, plainColor) = blurredStyleAndColor(lyricStyle, Color.White.copy(alpha = lit), softBlurRadius)
         var layout by remember(line.text) { mutableStateOf<TextLayoutResult?>(null) }
         Text(
             text = line.text,
-            style = lyricStyle,
-            color = Color.White.copy(alpha = lit),
+            style = plainStyle,
+            color = plainColor,
             onTextLayout = { layout = it },
             modifier = modifier.lyricParticles(layout, translationProgress, room).padding(room),
         )

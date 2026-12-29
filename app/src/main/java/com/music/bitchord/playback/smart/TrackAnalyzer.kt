@@ -109,7 +109,8 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
     private val stopped: Boolean
         get() = ListenTogether.state.value.inParty ||
             AppSettings.karaokeEnabled.value ||
-            com.music.bitchord.playback.karaoke.RemoteKaraokeClient.stemPlaybackActive.value
+            com.music.bitchord.playback.karaoke.RemoteKaraokeClient.stemPlaybackActive.value ||
+            pausedForVideo
 
     /** The last thermal status the system reported; see [overheated]. */
     @Volatile private var thermalStatus = 0
@@ -312,6 +313,10 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
         // a catalogue match on the network for a track the party will never
         // mix. See [stopped].
         if (stopped) return
+        if (disableOnDeviceInference) {
+            restoreOnce(trackId)
+            return
+        }
         if (trackId in running) return
         // A track measured in an earlier session costs nothing to restore, so
         // only the work below waits for the phone to cool.
@@ -1552,6 +1557,12 @@ class TrackAnalyzer(private val context: Context, private val cache: AudioCache)
 
         /** Timestamp ([SystemClock.elapsedRealtime]) of the most recent track transition. */
         @Volatile var lastTrackTransitionAtMs: Long = 0L
+
+        /** Skip on-device ONNX/PCM analysis on memory-constrained TVs; still restores cached results. */
+        @Volatile var disableOnDeviceInference: Boolean = false
+
+        /** Pauses background analysis while an active music video is loading or playing. */
+        @Volatile var pausedForVideo: Boolean = false
 
         private const val TAG = "BitChordTrackAnalyzer"
 

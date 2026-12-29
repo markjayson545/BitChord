@@ -127,31 +127,75 @@ fun TvApp(
     val versionSwitcher = remember { com.music.bitchord.ui.tv.player.TvVersionSwitcher() }
     val appContext = androidx.compose.ui.platform.LocalContext.current
 
-    // Warm the picture ahead of the surface: a playing music video is
-    // resolved and pre-buffered paused while browsing, the recorded video
-    // counterpart of an audio track likewise, and the next queue video's URL
-    // is resolved so its first frame does not start from a cold extract.
+    androidx.compose.runtime.DisposableEffect(versionSwitcher) {
+        com.music.bitchord.ui.tv.player.TvVersionSwitcher.active = versionSwitcher
+        onDispose {
+            if (com.music.bitchord.ui.tv.player.TvVersionSwitcher.active === versionSwitcher) {
+                com.music.bitchord.ui.tv.player.TvVersionSwitcher.active = null
+            }
+        }
+    }
+
+    // Observe the active track BEFORE preparing upcoming queue entries so an
+    // explicit Song/Video click commits its mode before upcoming items are evaluated.
+    val tvVersionMode by TvSettings.tvVersionMode.collectAsStateWithLifecycle()
+    val unavailableVideoIds by com.music.bitchord.ui.player.MusicVideoEngine.unavailableVideoIds.collectAsStateWithLifecycle()
     val preloadSong = playerState.song
-    LaunchedEffect(preloadSong?.videoId, preloadSong?.isVideo) {
+    val tvShowingVideo = preloadSong != null &&
+        preloadSong.isVideo &&
+        com.music.bitchord.playback.MusicOnlyPlayback.showsPicture(preloadSong.videoId) &&
+        preloadSong.videoId !in unavailableVideoIds &&
+        !versionSwitcher.shouldSuppressVideoPicture(preloadSong)
+    // Keep lyrics in sync with lyric settings (including Prefer Word-Synced) across
+    // all TV screens, even while browsing Settings with Now Playing & Popup closed.
+    com.music.bitchord.ui.tv.player.TvLyricsLoaderEffect(
+        viewModel = viewModel,
+        song = preloadSong,
+        durationMs = playerState.durationMs,
+        showVideo = tvShowingVideo,
+    )
+    LaunchedEffect(preloadSong?.videoId, preloadSong?.isVideo, mediaController) {
+        val song = preloadSong ?: return@LaunchedEffect
+        versionSwitcher.onCurrentSongObserved(song, mediaController, appContext)
+    }
+    val upcomingWindowKey = remember(playerState.queue, playerState.queueIndex) {
+        val start = (playerState.queueIndex + 1).coerceAtLeast(0)
+        val end = minOf(start + 3, playerState.queue.size)
+        if (start >= end) {
+            ""
+        } else {
+            (start until end).joinToString(",") { i ->
+                val s = playerState.queue[i]
+                "${s.videoId}:${if (s.isVideo) 1 else 0}"
+            }
+        }
+    }
+    LaunchedEffect(playerState.queueIndex, upcomingWindowKey, tvVersionMode, mediaController) {
+        versionSwitcher.prepareUpcomingQueue(
+            queue = playerState.queue,
+            currentIndex = playerState.queueIndex,
+            controller = mediaController,
+            context = appContext,
+        )
+    }
+    // Warm the picture ahead of the surface: a playing music video is pre-buffered
+    // paused while browsing; for audio tracks, warm only the counterpart URL (never
+    // spawning a competing hardware video decoder alongside animated Canvas artwork).
+    LaunchedEffect(preloadSong?.videoId, preloadSong?.isVideo, tvVersionMode) {
         val song = preloadSong ?: return@LaunchedEffect
         if (song.isVideo) {
-            com.music.bitchord.ui.player.MusicVideoEngine.preload(song.videoId, context = appContext)
-        } else {
+            if (!versionSwitcher.shouldSuppressVideoPicture(song)) {
+                com.music.bitchord.ui.player.MusicVideoEngine.preload(song.videoId, context = appContext)
+            }
+        } else if (tvVersionMode != com.music.bitchord.data.settings.TvVersionMode.MUSIC) {
             com.music.bitchord.playback.VersionChoiceStore.counterpartOf(song.videoId)
                 ?.takeIf { it.isVideo }
                 ?.let {
-                    com.music.bitchord.ui.player.MusicVideoEngine.preload(
+                    com.music.bitchord.ui.player.MusicVideoEngine.warmUrl(
                         it.videoId,
-                        context = appContext,
+                        appContext,
                     )
                 }
-        }
-    }
-    val nextSong = playerState.queue.getOrNull(playerState.queueIndex + 1)
-    LaunchedEffect(nextSong?.videoId, nextSong?.isVideo) {
-        if (nextSong?.isVideo == true) {
-            // URL + head disk cache only: never evict the current song's prepared decoder.
-            com.music.bitchord.ui.player.MusicVideoEngine.warmUrl(nextSong.videoId, appContext)
         }
     }
     val googleAccounts by viewModel.googleAccounts.collectAsStateWithLifecycle()
@@ -322,19 +366,21 @@ fun TvApp(
                                 showAccountDialog = true
                             },
                             onRunSetupAgain = { isRunningSetup = true },
+                            suppressPopupVideo = playerState.song?.let { versionSwitcher.shouldSuppressVideoPicture(it) } == true,
                         )
                     }
+                    val noScalePlayer = perf.isLowRam || perf.isLowTier || playerState.song?.isVideo == true
                     AnimatedVisibility(
                         visible = isNowPlayingOpen,
-                        enter = if (perf.minimalPlayerMotion) {
-                            EnterTransition.None
-                        } else {
-                            scaleIn(initialScale = 0.94f, animationSpec = tween(260)) + fadeIn(tween(220))
+                        enter = when {
+                            perf.minimalPlayerMotion -> EnterTransition.None
+                            noScalePlayer -> fadeIn(tween(180))
+                            else -> scaleIn(initialScale = 0.94f, animationSpec = tween(260)) + fadeIn(tween(220))
                         },
-                        exit = if (perf.minimalPlayerMotion) {
-                            ExitTransition.None
-                        } else {
-                            fadeOut(tween(180)) + scaleOut(targetScale = 0.97f, animationSpec = tween(180))
+                        exit = when {
+                            perf.minimalPlayerMotion -> ExitTransition.None
+                            noScalePlayer -> fadeOut(tween(150))
+                            else -> fadeOut(tween(180)) + scaleOut(targetScale = 0.97f, animationSpec = tween(180))
                         },
                     ) {
                         // The player places its own focus (scrubber or stage).
@@ -462,6 +508,7 @@ private fun TvMainShell(
     onOpenNowPlaying: () -> Unit,
     onOpenAccount: () -> Unit,
     onRunSetupAgain: () -> Unit,
+    suppressPopupVideo: Boolean = false,
 ) {
     val perf = LocalTvPerformance.current
     // What had focus when the player opened over this shell; it gets it back on close.
@@ -710,6 +757,7 @@ private fun TvMainShell(
                     viewModel = viewModel,
                     playerState = playerState,
                     onOpenNowPlaying = openNowPlaying,
+                    suppressVideo = suppressPopupVideo,
                 )
             }
         }

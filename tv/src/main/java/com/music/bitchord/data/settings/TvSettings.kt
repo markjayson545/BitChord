@@ -19,6 +19,18 @@ enum class TvPlayerStyle(val label: String) {
     AMOLED("AMOLED"),
 }
 
+/** Persisted playback version preference across the TV queue. */
+enum class TvVersionMode {
+    /** Follow each item as queued; switches to [VIDEO] once an OMV/video plays. */
+    AUTO,
+
+    /** Prefer music videos across subsequent queue items until toggled back to Music Only. */
+    VIDEO,
+
+    /** Explicitly toggled to Music Only; stay on audio until toggled back to Video. */
+    MUSIC,
+}
+
 /**
  * The Android TV app's own preferences. They live in the same preferences file
  * as [AppSettings] — `bitchord_settings` — under `tv_`-prefixed keys, so the
@@ -43,6 +55,7 @@ object TvSettings {
     val tvVideoAuto1080p = MutableStateFlow(true)
     val tvNavLayout = MutableStateFlow("left_rail")
     val tvPlayerStyle = MutableStateFlow(TvPlayerStyle.DEFAULT)
+    val tvVersionMode = MutableStateFlow(TvVersionMode.AUTO)
     val tvNowPlayingPopupEnabled = MutableStateFlow(true)
     val karaokeServerUrl = MutableStateFlow("")
     val karaokeServerToken = MutableStateFlow("")
@@ -78,6 +91,9 @@ object TvSettings {
         tvPlayerStyle.value = runCatching {
             TvPlayerStyle.valueOf(prefs.getString(KEY_TV_PLAYER_STYLE, null) ?: TvPlayerStyle.DEFAULT.name)
         }.getOrDefault(TvPlayerStyle.DEFAULT)
+        tvVersionMode.value = runCatching {
+            TvVersionMode.valueOf(prefs.getString(KEY_TV_VERSION_MODE, null) ?: TvVersionMode.AUTO.name)
+        }.getOrDefault(TvVersionMode.AUTO)
         tvNowPlayingPopupEnabled.value = prefs.getBoolean(KEY_TV_NOW_PLAYING_POPUP, true)
         karaokeServerUrl.value = prefs.getString(KEY_KARAOKE_SERVER_URL, "") ?: ""
         karaokeServerToken.value = prefs.getString(KEY_KARAOKE_SERVER_TOKEN, "") ?: ""
@@ -371,7 +387,13 @@ object TvSettings {
     private const val KEY_TV_VIDEO_AUTO_1080P = "tv_video_auto_1080p"
     private const val KEY_TV_NAV_LAYOUT = "tv_nav_layout"
     private const val KEY_TV_PLAYER_STYLE = "tv_player_style"
+    private const val KEY_TV_VERSION_MODE = "tv_version_mode"
     private const val KEY_TV_NOW_PLAYING_POPUP = "tv_now_playing_popup"
+
+    fun setTvVersionMode(mode: TvVersionMode) {
+        tvVersionMode.value = mode
+        save { putString(KEY_TV_VERSION_MODE, mode.name) }
+    }
     fun setKaraokePreloadCount(count: Int) {
         val clamped = count.coerceIn(0, 5)
         karaokePreloadCount.value = clamped

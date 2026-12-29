@@ -49,6 +49,7 @@ class TvStartup : Initializer<Unit> {
             TrackAnalyzer.forceLowPriority = true
             TrackAnalyzer.maxInferenceThreads = if (Runtime.getRuntime().availableProcessors() <= 4) 1 else 2
             TrackAnalyzer.trackStartGraceMs = 4_000L
+            TrackAnalyzer.disableOnDeviceInference = lowRam
 
             // Music-video picture, tiered by this box's real hardware decoders:
             // loads saved quality prefs up front, enables 4K VP9/AV1 where HW decode exists,
@@ -89,11 +90,13 @@ class TvStartup : Initializer<Unit> {
             MusicVideoLimits.skipAlignmentMeasure = true
             // Give primary clients enough time before racing visionOS so 4K/2K isn't downgraded.
             MusicVideoLimits.visionOsDelayMs = 1_200L
-            // Prime MediaTek/MStar ~650ms OMX hardware pipeline so initial playback doesn't stall.
-            MusicVideoLimits.minBufferMs = 6_000
-            MusicVideoLimits.maxBufferMs = if (profile.tier == TvVideoTier.UHD_4K) 20_000 else 15_000
-            MusicVideoLimits.bufferForPlaybackMs = 750
+            // Prime MediaTek/MStar ~650ms OMX hardware pipeline with enough cushion
+            // for 4K VP9 without stalling on initial HTTP range reads.
+            MusicVideoLimits.minBufferMs = 10_000
+            MusicVideoLimits.maxBufferMs = if (profile.tier == TvVideoTier.UHD_4K) 25_000 else 18_000
+            MusicVideoLimits.bufferForPlaybackMs = if (profile.tier == TvVideoTier.UHD_4K) 800 else 600
             MusicVideoLimits.bufferForPlaybackAfterRebufferMs = 1_500
+            MusicVideoLimits.prefetchNextChunk = true
             MusicVideoLimits.readOnlyStreamDiskCache = true
             MusicVideoLimits.preferredVideoMimeTypes = when {
                 profile.preferH264 -> listOf(
